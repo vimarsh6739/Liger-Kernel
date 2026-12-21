@@ -457,6 +457,47 @@ def test_correctness_silumul_with_multipliers(bsz, seq_len, size, gate_multiplie
     torch.testing.assert_close(b1.grad, b2.grad, atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize("tiled", [False, True], ids=["row", "tiled"])
+def test_silumul_preserves_saved_inputs(monkeypatch, tiled):
+    """Another branch and a second backward both need the original activations."""
+    if tiled and not torch.cuda.is_available():
+        pytest.skip("The tiled SwiGLU kernel requires CUDA")
+    monkeypatch.setattr(swiglu_ops, "_should_tile", lambda n_cols: tiled)
+    a = torch.randn(2, 3, 1031, device=device, requires_grad=True)
+    b = torch.randn_like(a, requires_grad=True)
+    a_before, b_before = a.detach().clone(), b.detach().clone()
+
+    ref = a.square() + _ref_silu_mul(a, b)
+    out = a.square() + LigerSiLUMulFunction.apply(a, b)
+    for retain_graph in (True, False):
+        seed = torch.randn_like(out)
+        expected = torch.autograd.grad(ref, (a, b), seed, retain_graph=retain_graph)
+        actual = torch.autograd.grad(out, (a, b), seed, retain_graph=retain_graph)
+        torch.testing.assert_close(a, a_before, rtol=0, atol=0)
+        torch.testing.assert_close(b, b_before, rtol=0, atol=0)
+        torch.testing.assert_close(actual, expected)
+
+
+def test_silumul_shared_input():
+    """Autograd must receive both partial derivatives when the inputs alias."""
+    x = torch.randn(4, 37, device=device, requires_grad=True)
+    (expected,) = torch.autograd.grad(_ref_silu_mul(x, x).sum(), x)
+    (actual,) = torch.autograd.grad(LigerSiLUMulFunction.apply(x, x).sum(), x)
+    torch.testing.assert_close(actual, expected)
+
+
+def test_swiglu_backward_preserves_input_views():
+    """The two input views can share the same gate-up projection storage."""
+    gate_up = torch.randn(4, 74, device=device, requires_grad=True)
+    a, b = gate_up.chunk(2, dim=-1)
+    before = gate_up.detach().clone()
+    seed = torch.randn_like(a)
+    expected = torch.autograd.grad(_ref_silu_mul(a, b), (a, b), seed)
+    actual = swiglu_ops.swiglu_backward(a, b, seed)
+    torch.testing.assert_close(gate_up, before, rtol=0, atol=0)
+    torch.testing.assert_close(actual, expected)
+
+
 def test_silumul_default_multipliers_backward_compat():
     """Calling LigerSiLUMulFunction.apply(a, b) without multipliers must behave exactly as before."""
     _a = torch.randn(4, 16, 32, device=device, dtype=torch.float32)
