@@ -93,7 +93,6 @@ def _log_mass(
 @triton.jit
 def _score_centering_kernel(
     X_ptr,
-    policy_ptr,
     X_stride,
     ids_ptr,
     ids_stride,
@@ -121,44 +120,40 @@ def _score_centering_kernel(
     BLOCK_HEAD: tl.constexpr,
 ):
     """
-    Compute one row of score-centered loss and metrics. The two input
-    pointers alias the same logits. Only X_ptr is active. Policy weights,
-    tail mass and entropy are detached in this estimator, including when
-    the sampled token is in the top-k head.
+    Compute one row of score-centered loss and metrics. The sampled
+    and top-k log probabilities are active in the score. Detach their
+    uses in the importance weights and the entropy correction.
     """
     row = tl.program_id(0).to(tl.int64)
     X_ptr += row * X_stride
-    policy_ptr += row * X_stride
     ids_ptr += row * ids_stride
     sampler_topk_logps_ptr += row * sampler_topk_logps_stride
 
     # online logsumexp, plus sum(exp(z - m) * z) for the entropy
     m = float("-inf")
     d = 0.0
-    active_d = 0.0
     s = 0.0
     for start in range(0, n_cols, BLOCK_SIZE):
         offsets = start + tl.arange(0, BLOCK_SIZE)
         valid = offsets < n_cols
-        z = tl.load(policy_ptr + offsets, mask=valid, other=float("-inf")).to(tl.float32) * inv_temperature
-        m_new = tl.maximum(m, tl.max(z))
+        z = tl.load(X_ptr + offsets, mask=valid, other=float("-inf")).to(tl.float32) * inv_temperature
+        m_new = tl.maximum(m, vtc.stop_gradient(tl.max(z)))
         rescale = tl.exp(m - m_new)
         e = tl.exp(z - m_new)
         d = d * rescale + tl.sum(e)
-        active_z = tl.load(X_ptr + offsets, mask=valid, other=float("-inf")).to(tl.float32) * inv_temperature
-        active_d = active_d * rescale + tl.sum(tl.exp(active_z - m_new))
         s = s * rescale + tl.sum(tl.where(valid, e * z, 0.0))
         m = m_new
     lse = m + tl.log(d)
-    active_lse = m + tl.log(active_d)
-    entropy = lse - s / d
+    entropy = vtc.stop_gradient(lse - s / d)
 
     token = tl.load(ids_ptr)
-    logp_token = tl.load(policy_ptr + token).to(tl.float32) * inv_temperature - lse
+    sampled = tl.load(X_ptr + token).to(tl.float32) * inv_temperature - lse
+    logp_token = vtc.stop_gradient(sampled)
     head_offsets = tl.arange(0, BLOCK_HEAD)
     head_valid = head_offsets < n_head
     head_ids = tl.load(ids_ptr + 1 + head_offsets, mask=head_valid, other=0)
-    logp_head = tl.load(policy_ptr + head_ids, mask=head_valid, other=0.0).to(tl.float32) * inv_temperature - lse
+    head = tl.load(X_ptr + head_ids, mask=head_valid, other=0.0).to(tl.float32) * inv_temperature - lse
+    logp_head = vtc.stop_gradient(head)
     logq_head = tl.load(sampler_topk_logps_ptr + head_offsets, mask=head_valid, other=0.0).to(tl.float32)
     logq_token = tl.load(sampler_token_logps_ptr + row).to(tl.float32)
     advantage = tl.load(advantages_ptr + row).to(tl.float32)
@@ -178,7 +173,6 @@ def _score_centering_kernel(
         tl.maximum(rho, 1e-9)
     )
 
-    sampled = tl.load(X_ptr + token).to(tl.float32) * inv_temperature - active_lse
     score = token_weight * sampled
     if SCORE_CENTER:
         alpha = tl.exp(
@@ -190,7 +184,6 @@ def _score_centering_kernel(
         residual = tl.where(head_valid, mass - alpha * p_head, 0.0)
         # The sampler's tail is modeled as rho * p, so its centering term alpha * E_p[log p] = -alpha * entropy has
         # zero gradient: it only makes the loss value fully centered.
-        head = tl.load(X_ptr + head_ids, mask=head_valid, other=0.0).to(tl.float32) * inv_temperature - active_lse
         score = score - tl.sum(residual * head) + alpha * entropy
 
     tl.store(loss_ptr + row, -advantage * score)
@@ -293,24 +286,24 @@ def fused_linear_score_centering_forward(
             logits_chunk = logits_chunk + bias
 
         logits_dtype = logits_chunk.dtype
-        x = logits_chunk.float() if needs_grad else logits_chunk
-        del logits_chunk
         loss_chunk = loss_1d[start:end]
         if needs_grad:
             # The sampled token can also be a top-k index. Accumulate the
             # overlapping gathers and the log-normalizer adjoint in FP32.
-            grad_logits = torch.zeros_like(x)
-            active = vtc.Duplicated(x, grad_logits)
+            grad_logits = torch.zeros_like(logits_chunk, dtype=torch.float32)
+            active = vtc.Duplicated(logits_chunk, grad_logits)
             loss = vtc.Duplicated(loss_chunk, torch.full_like(loss_chunk, 1.0 / normalizer))
             launch = _score_centering_reverse
         else:
-            active, loss = x, loss_chunk
+            active, loss = logits_chunk, loss_chunk
             launch = _score_centering_kernel
 
+        # Small vocabularies fit in a single tile. Extra warps add
+        # cross-warp reductions to the joint loss and gradient launch.
+        compact = needs_grad and V <= 4096 and not is_hip()
         launch[(end - start,)](
             active,
-            constant(x),
-            x.stride(0),
+            logits_chunk.stride(0),
             constant(ids[start:end]),
             ids.stride(0),
             constant(sampler_token_logps[start:end]),
@@ -328,12 +321,13 @@ def fused_linear_score_centering_forward(
             SCORE_CENTER=score_center,
             BLOCK_SIZE=min(MAX_FUSED_SIZE, triton.next_power_of_2(V)),
             BLOCK_HEAD=triton.next_power_of_2(max(n_head, 1)),
-            num_warps=32 if not is_hip() else 16,
+            num_warps=8 if compact else (16 if is_hip() else 32),
+            num_stages=1 if compact else 3,
             **correction_flags,
         )
         if not needs_grad:
             continue
-        del active, x
+        del active, logits_chunk
         grad_logits_chunk = grad_logits.to(logits_dtype)
         del grad_logits
 
