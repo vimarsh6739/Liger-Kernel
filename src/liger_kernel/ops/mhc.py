@@ -8,6 +8,7 @@ from typing import Union
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from liger_kernel.ops.utils import ensure_contiguous
 
@@ -896,69 +897,7 @@ def _mhc_pre_fwd_kernel(
     )
 
 
-@triton.jit
-def _mhc_pre_bwd_kernel(
-    x_ptr,
-    hpre_ptr,
-    grad_out_ptr,
-    grad_x_ptr,
-    grad_h_ptr,
-    N: tl.constexpr,
-    HC: tl.constexpr,
-    C: tl.constexpr,
-    stride_xn: tl.constexpr,
-    stride_xh: tl.constexpr,
-    stride_xc: tl.constexpr,
-    stride_hn: tl.constexpr,
-    stride_hh: tl.constexpr,
-    stride_gon: tl.constexpr,
-    stride_goc: tl.constexpr,
-    stride_gxn: tl.constexpr,
-    stride_gxh: tl.constexpr,
-    stride_gxc: tl.constexpr,
-    stride_ghn: tl.constexpr,
-    stride_ghh: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-):
-    pid_n = tl.program_id(0).to(tl.int64)
-    pid_c = tl.program_id(1)
-
-    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
-
-    go = tl.load(
-        grad_out_ptr + n_offs[:, None] * stride_gon + c_offs[None, :] * stride_goc,
-        mask=(n_offs[:, None] < N) & (c_offs[None, :] < C),
-        other=0.0,
-    ).to(tl.float32)
-
-    # grad_x = grad_out * hpre
-    for s in tl.static_range(0, HC):
-        h_s = tl.load(
-            hpre_ptr + n_offs * stride_hn + s * stride_hh,
-            mask=(n_offs < N),
-            other=0.0,
-        ).to(tl.float32)
-        gx = go * h_s[:, None]
-        tl.store(
-            grad_x_ptr + n_offs[:, None] * stride_gxn + s * stride_gxh + c_offs[None, :] * stride_gxc,
-            gx,
-            mask=(n_offs[:, None] < N) & (c_offs[None, :] < C),
-        )
-
-        # grad_hpre: dot(go, x_s) over C -> atomic add
-        xs = tl.load(
-            x_ptr + n_offs[:, None] * stride_xn + s * stride_xh + c_offs[None, :] * stride_xc,
-            mask=(n_offs[:, None] < N) & (c_offs[None, :] < C),
-            other=0.0,
-        ).to(tl.float32)
-        part = tl.sum(go * xs, axis=1)
-        tl.atomic_add(
-            grad_h_ptr + n_offs * stride_ghn + s * stride_ghh,
-            part,
-            mask=n_offs < N,
-        )
+_mhc_pre_vjp = vtc.autodiff(_mhc_pre_fwd_kernel, fast_math=True, zeroed_grad_args=("x_ptr",))
 
 
 def mhc_pre_fwd(
@@ -1015,17 +954,19 @@ def mhc_pre_bwd(
     assert grad_out.shape == (N, C)
 
     if out_grad_x is None:
-        out_grad_x = torch.empty_like(x, dtype=torch.float32)
+        out_grad_x = torch.zeros_like(x, dtype=torch.float32)
+    else:
+        out_grad_x.zero_()
     if out_grad_h is None:
         out_grad_h = torch.zeros((N, HC), device=x.device, dtype=torch.float32)
 
     grid = (triton.cdiv(N, block_n), triton.cdiv(C, block_c))
-    _mhc_pre_bwd_kernel[grid](
-        x,
-        h_pre,
-        grad_out,
-        out_grad_x,
-        out_grad_h,
+    # The X gradient was assigned in the original backward.
+    # Coefficient buffers accumulate across channel tiles and may be prefilled.
+    _mhc_pre_vjp[grid](
+        vtc.Duplicated(x.to(out_grad_x.dtype), out_grad_x),
+        vtc.Duplicated(h_pre.to(out_grad_h.dtype), out_grad_h),
+        vtc.DuplicatedNoNeed.from_seed(grad_out),
         N=N,
         HC=HC,
         C=C,
@@ -1034,13 +975,8 @@ def mhc_pre_bwd(
         stride_xc=x.stride(2),
         stride_hn=h_pre.stride(0),
         stride_hh=h_pre.stride(1),
-        stride_gon=grad_out.stride(0),
-        stride_goc=grad_out.stride(1),
-        stride_gxn=out_grad_x.stride(0),
-        stride_gxh=out_grad_x.stride(1),
-        stride_gxc=out_grad_x.stride(2),
-        stride_ghn=out_grad_h.stride(0),
-        stride_ghh=out_grad_h.stride(1),
+        stride_on=grad_out.stride(0),
+        stride_oc=grad_out.stride(1),
         BLOCK_N=block_n,
         BLOCK_C=block_c,
         num_warps=num_warps,
