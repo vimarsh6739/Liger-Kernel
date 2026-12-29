@@ -384,6 +384,7 @@ def _triton_rope_strided(
     pad_kh: tl.constexpr,
     pad_rd: tl.constexpr,
     pad_tail: tl.constexpr,
+    CONTIGUOUS: tl.constexpr = False,
 ):
     # One program per token. Tokens are the first two dims of q/k ([S, B] or [B, S]),
     # read through arbitrary strides (e.g. Q/K views of a fused QKV projection) and
@@ -399,12 +400,22 @@ def _triton_rope_strided(
     cmask = c < rd // 2
     cos_row = tl.load(cos_ptr + s * cos_row_stride + c, mask=cmask, other=0).to(tl.float32)[None, :]
     sin_row = tl.load(sin_ptr + s * cos_row_stride + c, mask=cmask, other=0).to(tl.float32)[None, :]
+    # The VJP receives contiguous inputs and writes contiguous shadows.
+    # Use the same flat offset for source and destination in that case.
+    if CONTIGUOUS:
+        q_offset = pid * (n_qh * hd)
+        k_offset = pid * (n_kh * hd)
+        q_stride_h = hd
+        k_stride_h = hd
+    else:
+        q_offset = i0 * q_stride_0 + i1 * q_stride_1
+        k_offset = i0 * k_stride_0 + i1 * k_stride_1
     _rope_strided_one(
-        q_ptr, q_out_ptr, i0 * q_stride_0 + i1 * q_stride_1, q_stride_h, pid * (n_qh * hd),
+        q_ptr, q_out_ptr, q_offset, q_stride_h, pid * (n_qh * hd),
         cos_row, sin_row, n_qh, hd, rd, pad_qh, pad_rd, pad_tail,
     )  # fmt: skip
     _rope_strided_one(
-        k_ptr, k_out_ptr, i0 * k_stride_0 + i1 * k_stride_1, k_stride_h, pid * (n_kh * hd),
+        k_ptr, k_out_ptr, k_offset, k_stride_h, pid * (n_kh * hd),
         cos_row, sin_row, n_kh, hd, rd, pad_kh, pad_rd, pad_tail,
     )  # fmt: skip
 
@@ -443,8 +454,8 @@ def _rope_strided(q, k, cos, sin, rotary_dim, seq_dim, backward):
     n_qh, n_kh = q.size(2), k.size(2)
     tail = head_dim - rotary_dim
     if backward:
-        # RoPE is linear in Q and K. Use the seeds as read-only primal
-        # values so we need neither a saved projection nor strided shadows.
+        # The VJP is independent of the original Q and K. Their unused
+        # input slots can share storage with both seeds.
         q, k = q.contiguous(), k.contiguous()
         args = (
             vtc.Duplicated(q, q_out.zero_()),
@@ -464,6 +475,7 @@ def _rope_strided(q, k, cos, sin, rotary_dim, seq_dim, backward):
         k.stride(0), k.stride(1), k.stride(2),
         q.size(1),
         SEQ_DIM=seq_dim,
+        CONTIGUOUS=backward,
         n_qh=n_qh,
         n_kh=n_kh,
         hd=head_dim,
