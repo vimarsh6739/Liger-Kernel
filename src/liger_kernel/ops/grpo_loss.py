@@ -629,7 +629,9 @@ class GrpoLossFunction(torch.autograd.Function):
         else:
             raise ValueError(f"Unknown loss_type: {loss_type}")
 
-        kwargs = {"BLOCK_N": 4096, "num_stages": 1, "num_warps": 16}
+        # Let a program consume typical vocabulary rows in one or two tiles.
+        block_n = min(16384, triton.next_power_of_2(N))
+        kwargs = {"BLOCK_N": block_n, "num_stages": 1, "num_warps": 8 if block_n >= 8192 else 4}
 
         def passive(tensor):
             return vtc.Const(tensor) if tensor is not None else None
