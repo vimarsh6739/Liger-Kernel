@@ -82,6 +82,11 @@ def geglu_backward(a, b, dc):
 
     BLOCK_SIZE, num_warps = calculate_settings(n_cols)
 
+    # Split wide rows across more warps for the two generated stores.
+    # Keep the forward schedule and the existing small-row launch.
+    if BLOCK_SIZE == 4096 and a.dtype in (torch.float16, torch.bfloat16):
+        num_warps = 16
+
     da, db = torch.zeros_like(a), torch.zeros_like(b)
     with device_context(a.device):
         _geglu_vjp[(n_rows,)](
