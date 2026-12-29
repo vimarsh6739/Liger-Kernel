@@ -3,6 +3,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from liger_kernel.ops.softmax import _softmax_backward
 from liger_kernel.ops.softmax import _softmax_forward
@@ -299,437 +300,10 @@ def _fused_neighborhood_attention_av_kernel(
     tl.store(out_ptrs, acc, mask=valid_mask)
 
 
-@triton.jit
-def _fused_neighborhood_attention_grad_qk_kernel(
-    grad_attn_ptr,
-    K_ptr,
-    grad_Q_ptr,
-    grad_attn_batch_stride,
-    grad_attn_head_stride,
-    grad_attn_seq_stride,
-    grad_attn_seq2_stride,
-    k_batch_stride,
-    k_head_stride,
-    k_seq_stride,
-    k_dim_stride,
-    grad_q_batch_stride,
-    grad_q_head_stride,
-    grad_q_seq_stride,
-    grad_q_dim_stride,
-    batch_size: tl.constexpr,
-    num_heads: tl.constexpr,
-    seq_len: tl.constexpr,
-    head_dim: tl.constexpr,
-    scale: tl.constexpr,
-    BLOCK_SIZE_M: tl.constexpr,
-    BLOCK_SIZE_N: tl.constexpr,
-    BLOCK_SIZE_K: tl.constexpr,
-    num_stages: tl.constexpr,
-    num_warps: tl.constexpr,
-):
-    """
-    Compute gradient with respect to queries: grad_Q = grad_attn @ K * scale.
-
-    This kernel computes the gradient of the loss with respect to the query tensor
-    by multiplying the gradient of attention weights with the key tensor. The
-    computation follows the chain rule for the attention mechanism.
-
-    Args:
-        grad_attn_ptr: Pointer to gradient of attention weights [batch_size, num_heads, seq_len, seq_len]
-        K_ptr: Pointer to key tensor [batch_size, num_heads, seq_len, head_dim]
-        grad_Q_ptr: Pointer to output gradient tensor [batch_size, num_heads, seq_len, head_dim]
-        grad_attn_*_stride: Strides for gradient attention tensor
-        k_*_stride: Strides for key tensor
-        grad_q_*_stride: Strides for gradient query tensor
-        batch_size: Number of batches
-        num_heads: Number of attention heads
-        seq_len: Sequence length
-        head_dim: Dimension of each attention head
-        scale: Scaling factor applied to attention scores
-        BLOCK_SIZE_M: Block size for sequence dimension (rows)
-        BLOCK_SIZE_N: Block size for head dimension (cols)
-        BLOCK_SIZE_K: Block size for sequence dimension (reduction)
-        num_stages: Number of pipeline stages
-        num_warps: Number of warps
-
-    Grid: (batch_size * num_heads, cdiv(seq_len, BLOCK_SIZE_M), cdiv(head_dim, BLOCK_SIZE_N))
-    Each program computes a tile of the query gradient matrix.
-    """
-    batch_head_id = tl.program_id(0)
-    tile_m = tl.program_id(1)
-    tile_n = tl.program_id(2)
-
-    batch_id = batch_head_id // num_heads
-    head_id = batch_head_id % num_heads
-
-    row_start = tile_m * BLOCK_SIZE_M
-    col_start = tile_n * BLOCK_SIZE_N
-
-    row_offsets = row_start + tl.arange(0, BLOCK_SIZE_M)
-    col_offsets = col_start + tl.arange(0, BLOCK_SIZE_N)
-
-    acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-
-    for k_start in range(0, seq_len, BLOCK_SIZE_K):
-        k_offsets = k_start + tl.arange(0, BLOCK_SIZE_K)
-        k_mask = k_offsets < seq_len
-
-        grad_attn_ptrs = (
-            grad_attn_ptr
-            + batch_id * grad_attn_batch_stride
-            + head_id * grad_attn_head_stride
-            + row_offsets[:, None] * grad_attn_seq_stride
-            + k_offsets[None, :] * grad_attn_seq2_stride
-        )
-        grad_attn_mask = (row_offsets[:, None] < seq_len) & k_mask[None, :]
-        grad_attn_chunk = tl.load(grad_attn_ptrs, mask=grad_attn_mask, other=0.0)
-
-        k_ptrs = (
-            K_ptr
-            + batch_id * k_batch_stride
-            + head_id * k_head_stride
-            + k_offsets[:, None] * k_seq_stride
-            + col_offsets[None, :] * k_dim_stride
-        )
-        k_mask_2d = k_mask[:, None] & (col_offsets[None, :] < head_dim)
-        k_chunk = tl.load(k_ptrs, mask=k_mask_2d, other=0.0)
-
-        acc += tl.dot(grad_attn_chunk, k_chunk)
-
-    acc = acc * scale
-
-    grad_q_ptrs = (
-        grad_Q_ptr
-        + batch_id * grad_q_batch_stride
-        + head_id * grad_q_head_stride
-        + row_offsets[:, None] * grad_q_seq_stride
-        + col_offsets[None, :] * grad_q_dim_stride
-    )
-    valid_mask = (row_offsets[:, None] < seq_len) & (col_offsets[None, :] < head_dim)
-    tl.store(grad_q_ptrs, acc, mask=valid_mask)
+_qk_vjp = vtc.autodiff(_fused_neighborhood_attention_qk_kernel, fast_math=True, zeroed_grad_args=("Q_ptr", "K_ptr"))
 
 
-@triton.jit
-def _fused_neighborhood_attention_grad_k_kernel(
-    grad_attn_ptr,
-    Q_ptr,
-    grad_K_ptr,
-    grad_attn_batch_stride,
-    grad_attn_head_stride,
-    grad_attn_seq_stride,
-    grad_attn_seq2_stride,
-    q_batch_stride,
-    q_head_stride,
-    q_seq_stride,
-    q_dim_stride,
-    grad_k_batch_stride,
-    grad_k_head_stride,
-    grad_k_seq_stride,
-    grad_k_dim_stride,
-    batch_size: tl.constexpr,
-    num_heads: tl.constexpr,
-    seq_len: tl.constexpr,
-    head_dim: tl.constexpr,
-    scale: tl.constexpr,
-    BLOCK_SIZE_M: tl.constexpr,
-    BLOCK_SIZE_N: tl.constexpr,
-    BLOCK_SIZE_K: tl.constexpr,
-    num_stages: tl.constexpr,
-    num_warps: tl.constexpr,
-):
-    """
-    Compute gradient with respect to keys: grad_K = grad_attn^T @ Q * scale.
-
-    This kernel computes the gradient of the loss with respect to the key tensor
-    by multiplying the transpose of the gradient of attention weights with the
-    query tensor. The computation follows the chain rule for the attention mechanism.
-
-    Args:
-        grad_attn_ptr: Pointer to gradient of attention weights [batch_size, num_heads, seq_len, seq_len]
-        Q_ptr: Pointer to query tensor [batch_size, num_heads, seq_len, head_dim]
-        grad_K_ptr: Pointer to output gradient tensor [batch_size, num_heads, seq_len, head_dim]
-        grad_attn_*_stride: Strides for gradient attention tensor
-        q_*_stride: Strides for query tensor
-        grad_k_*_stride: Strides for gradient key tensor
-        batch_size: Number of batches
-        num_heads: Number of attention heads
-        seq_len: Sequence length
-        head_dim: Dimension of each attention head
-        scale: Scaling factor applied to attention scores
-        BLOCK_SIZE_M: Block size for sequence dimension (rows)
-        BLOCK_SIZE_N: Block size for head dimension (cols)
-        BLOCK_SIZE_K: Block size for sequence dimension (reduction)
-        num_stages: Number of pipeline stages
-        num_warps: Number of warps
-
-    Grid: (batch_size * num_heads, cdiv(seq_len, BLOCK_SIZE_M), cdiv(head_dim, BLOCK_SIZE_N))
-    Each program computes a tile of the key gradient matrix.
-    """
-    batch_head_id = tl.program_id(0)
-    tile_m = tl.program_id(1)
-    tile_n = tl.program_id(2)
-
-    batch_id = batch_head_id // num_heads
-    head_id = batch_head_id % num_heads
-
-    row_start = tile_m * BLOCK_SIZE_M
-    col_start = tile_n * BLOCK_SIZE_N
-
-    row_offsets = row_start + tl.arange(0, BLOCK_SIZE_M)
-    col_offsets = col_start + tl.arange(0, BLOCK_SIZE_N)
-
-    acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-
-    for k_start in range(0, seq_len, BLOCK_SIZE_K):
-        k_offsets = k_start + tl.arange(0, BLOCK_SIZE_K)
-        k_mask = k_offsets < seq_len
-
-        q_ptrs = (
-            Q_ptr
-            + batch_id * q_batch_stride
-            + head_id * q_head_stride
-            + k_offsets[:, None] * q_seq_stride
-            + col_offsets[None, :] * q_dim_stride
-        )
-        q_mask = k_mask[:, None] & (col_offsets[None, :] < head_dim)
-        q_chunk = tl.load(q_ptrs, mask=q_mask, other=0.0)
-
-        grad_attn_T_ptrs = (
-            grad_attn_ptr
-            + batch_id * grad_attn_batch_stride
-            + head_id * grad_attn_head_stride
-            + row_offsets[:, None] * grad_attn_seq2_stride
-            + k_offsets[None, :] * grad_attn_seq_stride
-        )
-        grad_attn_T_mask = (row_offsets[:, None] < seq_len) & k_mask[None, :]
-        grad_attn_T_chunk = tl.load(grad_attn_T_ptrs, mask=grad_attn_T_mask, other=0.0)
-
-        acc += tl.dot(grad_attn_T_chunk, q_chunk)
-
-    acc = acc * scale
-
-    grad_k_ptrs = (
-        grad_K_ptr
-        + batch_id * grad_k_batch_stride
-        + head_id * grad_k_head_stride
-        + row_offsets[:, None] * grad_k_seq_stride
-        + col_offsets[None, :] * grad_k_dim_stride
-    )
-    valid_mask = (row_offsets[:, None] < seq_len) & (col_offsets[None, :] < head_dim)
-    tl.store(grad_k_ptrs, acc, mask=valid_mask)
-
-
-@triton.jit
-def _fused_neighborhood_attention_grad_v_kernel(
-    Attn_ptr,
-    grad_output_ptr,
-    grad_V_ptr,
-    attn_batch_stride,
-    attn_head_stride,
-    attn_seq_stride,
-    attn_seq2_stride,
-    grad_out_batch_stride,
-    grad_out_head_stride,
-    grad_out_seq_stride,
-    grad_out_dim_stride,
-    grad_v_batch_stride,
-    grad_v_head_stride,
-    grad_v_seq_stride,
-    grad_v_dim_stride,
-    batch_size: tl.constexpr,
-    num_heads: tl.constexpr,
-    seq_len: tl.constexpr,
-    head_dim: tl.constexpr,
-    BLOCK_SIZE_M: tl.constexpr,
-    BLOCK_SIZE_N: tl.constexpr,
-    BLOCK_SIZE_K: tl.constexpr,
-    num_stages: tl.constexpr,
-    num_warps: tl.constexpr,
-):
-    """
-    Compute gradient with respect to values: grad_V = Attn^T @ grad_output.
-
-    This kernel computes the gradient of the loss with respect to the value tensor
-    by multiplying the transpose of the attention weights with the gradient of the
-    output. The computation follows the chain rule for the attention mechanism.
-
-    Args:
-        Attn_ptr: Pointer to attention weights [batch_size, num_heads, seq_len, seq_len]
-        grad_output_ptr: Pointer to gradient of output [batch_size, num_heads, seq_len, head_dim]
-        grad_V_ptr: Pointer to output gradient tensor [batch_size, num_heads, seq_len, head_dim]
-        attn_*_stride: Strides for attention weights tensor
-        grad_out_*_stride: Strides for gradient output tensor
-        grad_v_*_stride: Strides for gradient value tensor
-        batch_size: Number of batches
-        num_heads: Number of attention heads
-        seq_len: Sequence length
-        head_dim: Dimension of each attention head
-        BLOCK_SIZE_M: Block size for sequence dimension (rows)
-        BLOCK_SIZE_N: Block size for head dimension (cols)
-        BLOCK_SIZE_K: Block size for sequence dimension (reduction)
-        num_stages: Number of pipeline stages
-        num_warps: Number of warps
-
-    Grid: (batch_size * num_heads, cdiv(seq_len, BLOCK_SIZE_M), cdiv(head_dim, BLOCK_SIZE_N))
-    Each program computes a tile of the value gradient matrix.
-    """
-    batch_head_id = tl.program_id(0)
-    tile_m = tl.program_id(1)
-    tile_n = tl.program_id(2)
-
-    batch_id = batch_head_id // num_heads
-    head_id = batch_head_id % num_heads
-
-    row_start = tile_m * BLOCK_SIZE_M
-    col_start = tile_n * BLOCK_SIZE_N
-
-    row_offsets = row_start + tl.arange(0, BLOCK_SIZE_M)
-    col_offsets = col_start + tl.arange(0, BLOCK_SIZE_N)
-
-    acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-
-    for k_start in range(0, seq_len, BLOCK_SIZE_K):
-        k_offsets = k_start + tl.arange(0, BLOCK_SIZE_K)
-        k_mask = k_offsets < seq_len
-
-        attn_ptrs = (
-            Attn_ptr
-            + batch_id * attn_batch_stride
-            + head_id * attn_head_stride
-            + k_offsets[:, None] * attn_seq_stride
-            + row_offsets[None, :] * attn_seq2_stride
-        )
-        attn_mask = k_mask[:, None] & (row_offsets[None, :] < seq_len)
-        attn_chunk = tl.load(attn_ptrs, mask=attn_mask, other=0.0)
-
-        grad_out_ptrs = (
-            grad_output_ptr
-            + batch_id * grad_out_batch_stride
-            + head_id * grad_out_head_stride
-            + k_offsets[:, None] * grad_out_seq_stride
-            + col_offsets[None, :] * grad_out_dim_stride
-        )
-        grad_out_mask = k_mask[:, None] & (col_offsets[None, :] < head_dim)
-        grad_out_chunk = tl.load(grad_out_ptrs, mask=grad_out_mask, other=0.0)
-
-        acc += tl.dot(tl.trans(attn_chunk), grad_out_chunk)
-
-    grad_v_ptrs = (
-        grad_V_ptr
-        + batch_id * grad_v_batch_stride
-        + head_id * grad_v_head_stride
-        + row_offsets[:, None] * grad_v_seq_stride
-        + col_offsets[None, :] * grad_v_dim_stride
-    )
-    valid_mask = (row_offsets[:, None] < seq_len) & (col_offsets[None, :] < head_dim)
-    tl.store(grad_v_ptrs, acc, mask=valid_mask)
-
-
-@triton.jit
-def _fused_neighborhood_attention_grad_attn_kernel(
-    grad_output_ptr,
-    V_ptr,
-    grad_attn_ptr,
-    grad_out_batch_stride,
-    grad_out_head_stride,
-    grad_out_seq_stride,
-    grad_out_dim_stride,
-    v_batch_stride,
-    v_head_stride,
-    v_seq_stride,
-    v_dim_stride,
-    grad_attn_batch_stride,
-    grad_attn_head_stride,
-    grad_attn_seq_stride,
-    grad_attn_seq2_stride,
-    batch_size: tl.constexpr,
-    num_heads: tl.constexpr,
-    seq_len: tl.constexpr,
-    head_dim: tl.constexpr,
-    BLOCK_SIZE_M: tl.constexpr,
-    BLOCK_SIZE_N: tl.constexpr,
-    BLOCK_SIZE_K: tl.constexpr,
-    num_stages: tl.constexpr,
-    num_warps: tl.constexpr,
-):
-    """
-    Compute gradient with respect to attention weights: grad_attn = grad_output @ V^T.
-
-    This kernel computes the gradient of the loss with respect to the attention
-    weights by multiplying the gradient of the output with the transpose of the
-    value tensor. This gradient will later be passed through the softmax backward
-    pass to compute gradients for the attention scores.
-
-    Args:
-        grad_output_ptr: Pointer to gradient of output [batch_size, num_heads, seq_len, head_dim]
-        V_ptr: Pointer to value tensor [batch_size, num_heads, seq_len, head_dim]
-        grad_attn_ptr: Pointer to output gradient tensor [batch_size, num_heads, seq_len, seq_len]
-        grad_out_*_stride: Strides for gradient output tensor
-        v_*_stride: Strides for value tensor
-        grad_attn_*_stride: Strides for gradient attention tensor
-        batch_size: Number of batches
-        num_heads: Number of attention heads
-        seq_len: Sequence length
-        head_dim: Dimension of each attention head
-        BLOCK_SIZE_M: Block size for sequence dimension (rows)
-        BLOCK_SIZE_N: Block size for sequence dimension (cols)
-        BLOCK_SIZE_K: Block size for head dimension (reduction)
-        num_stages: Number of pipeline stages
-        num_warps: Number of warps
-
-    Grid: (batch_size * num_heads, cdiv(seq_len, BLOCK_SIZE_M), cdiv(seq_len, BLOCK_SIZE_N))
-    Each program computes a tile of the attention gradient matrix.
-    """
-    batch_head_id = tl.program_id(0)
-    tile_m = tl.program_id(1)
-    tile_n = tl.program_id(2)
-
-    batch_id = batch_head_id // num_heads
-    head_id = batch_head_id % num_heads
-
-    row_start = tile_m * BLOCK_SIZE_M
-    col_start = tile_n * BLOCK_SIZE_N
-
-    row_offsets = row_start + tl.arange(0, BLOCK_SIZE_M)
-    col_offsets = col_start + tl.arange(0, BLOCK_SIZE_N)
-
-    acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-
-    for k_start in range(0, head_dim, BLOCK_SIZE_K):
-        k_offsets = k_start + tl.arange(0, BLOCK_SIZE_K)
-        k_mask = k_offsets < head_dim
-
-        grad_out_ptrs = (
-            grad_output_ptr
-            + batch_id * grad_out_batch_stride
-            + head_id * grad_out_head_stride
-            + row_offsets[:, None] * grad_out_seq_stride
-            + k_offsets[None, :] * grad_out_dim_stride
-        )
-        grad_out_mask = (row_offsets[:, None] < seq_len) & k_mask[None, :]
-        grad_out_chunk = tl.load(grad_out_ptrs, mask=grad_out_mask, other=0.0)
-
-        v_ptrs = (
-            V_ptr
-            + batch_id * v_batch_stride
-            + head_id * v_head_stride
-            + col_offsets[None, :] * v_seq_stride
-            + k_offsets[:, None] * v_dim_stride
-        )
-        v_mask = (col_offsets[None, :] < seq_len) & k_mask[:, None]
-        v_chunk = tl.load(v_ptrs, mask=v_mask, other=0.0)
-
-        acc += tl.dot(grad_out_chunk, v_chunk)
-
-    grad_attn_ptrs = (
-        grad_attn_ptr
-        + batch_id * grad_attn_batch_stride
-        + head_id * grad_attn_head_stride
-        + row_offsets[:, None] * grad_attn_seq_stride
-        + col_offsets[None, :] * grad_attn_seq2_stride
-    )
-    valid_mask = (row_offsets[:, None] < seq_len) & (col_offsets[None, :] < seq_len)
-    tl.store(grad_attn_ptrs, acc, mask=valid_mask)
+_av_vjp = vtc.autodiff(_fused_neighborhood_attention_av_kernel, fast_math=True, zeroed_grad_args=("Attn_ptr", "V_ptr"))
 
 
 def fused_neighborhood_attention_forward(
@@ -754,7 +328,7 @@ def fused_neighborhood_attention_forward(
         return_lse: Whether to return log-sum-exp values
 
     Returns:
-        Output, attention weights, saved softmax tensor and launch parameters.
+        Output, attention weights, saved softmax tensor, mask and launch parameters.
     """
     batch_size, num_heads, seq_len, head_dim = query.shape
 
@@ -856,18 +430,17 @@ def fused_neighborhood_attention_forward(
         raise NotImplementedError("return_lse=True is not supported yet.")
 
     softmax_params = (BLOCK_SIZE_softmax, num_warps_softmax, multi_block_launch)
-    saved = qk_reshaped
-    return output, attn_weights, saved, softmax_params
+    return output, attn_weights, qk_reshaped, mask, softmax_params
 
 
 class LigerFusedNeighborhoodAttentionFunction(torch.autograd.Function):
     @staticmethod
     @ensure_contiguous
     def forward(ctx, query, key, value, kernel_size=7, dilation=1, scale=None):
-        output, attn_weights, saved, softmax_params = fused_neighborhood_attention_forward(
+        output, attn_weights, saved, mask, softmax_params = fused_neighborhood_attention_forward(
             query, key, value, kernel_size, dilation, scale
         )
-        ctx.save_for_backward(query, key, value, attn_weights, saved)
+        ctx.save_for_backward(query, key, value, attn_weights, saved, mask)
         ctx.kernel_size = kernel_size
         ctx.dilation = dilation
         ctx.scale = scale
@@ -877,7 +450,7 @@ class LigerFusedNeighborhoodAttentionFunction(torch.autograd.Function):
     @staticmethod
     @ensure_contiguous
     def backward(ctx, grad_output):
-        query, key, value, attn_weights, saved = ctx.saved_tensors
+        query, key, value, attn_weights, saved, mask = ctx.saved_tensors
         BLOCK_SIZE_softmax, num_warps_softmax, multi_block_launch = ctx.softmax_params
 
         batch_size, num_heads, seq_len, head_dim = query.shape
@@ -886,137 +459,54 @@ class LigerFusedNeighborhoodAttentionFunction(torch.autograd.Function):
         grad_query = torch.zeros_like(query)
         grad_key = torch.zeros_like(key)
         grad_value = torch.zeros_like(value)
-        grad_attn_weights = torch.zeros_like(attn_weights)
+        grad_attn = torch.zeros_like(attn_weights)
 
-        BLOCK_SIZE_M = min(64, triton.next_power_of_2(seq_len))
-        BLOCK_SIZE_N = min(64, triton.next_power_of_2(seq_len))
-        BLOCK_SIZE_K = min(64, triton.next_power_of_2(head_dim))
+        block = min(64, triton.next_power_of_2(seq_len))
+        block_k = max(16, triton.next_power_of_2(head_dim))
         num_stages = 4 if seq_len >= 512 else 2
         _, num_warps = calculate_settings(seq_len)
-
-        grid_grad_attn = (
-            batch_size * num_heads,
-            triton.cdiv(seq_len, BLOCK_SIZE_M),
-            triton.cdiv(seq_len, BLOCK_SIZE_N),
-        )
-        _fused_neighborhood_attention_grad_attn_kernel[grid_grad_attn](
-            grad_output,
-            value,
-            grad_attn_weights,
-            grad_output.stride(0),
-            grad_output.stride(1),
-            grad_output.stride(2),
-            grad_output.stride(3),
-            value.stride(0),
-            value.stride(1),
-            value.stride(2),
-            value.stride(3),
-            grad_attn_weights.stride(0),
-            grad_attn_weights.stride(1),
-            grad_attn_weights.stride(2),
-            grad_attn_weights.stride(3),
+        tokens = triton.cdiv(seq_len, block)
+        av_grid = (batch_size * num_heads, tokens, triton.cdiv(head_dim, block))
+        _av_vjp[av_grid](
+            vtc.Duplicated(attn_weights, grad_attn),
+            vtc.Duplicated(value, grad_value),
+            vtc.DuplicatedNoNeed.from_seed(grad_output),
+            *attn_weights.stride(),
+            *value.stride(),
+            *grad_output.stride(),
             batch_size,
             num_heads,
             seq_len,
             head_dim,
-            BLOCK_SIZE_M,
-            BLOCK_SIZE_N,
-            BLOCK_SIZE_K,
+            block,
+            block,
+            block_k,
             num_stages,
             num_warps,
         )
-
-        grad_attn_reshaped = grad_attn_weights.view(batch_size * num_heads * seq_len, seq_len)
-
-        grad_qk_reshaped = _softmax_backward(
-            grad_attn_reshaped, saved, BLOCK_SIZE_softmax, num_warps_softmax, multi_block_launch
-        )
-        grad_qk_scores = grad_qk_reshaped.view(batch_size, num_heads, seq_len, seq_len)
-
-        grid_grad_q = (batch_size * num_heads, triton.cdiv(seq_len, BLOCK_SIZE_M), triton.cdiv(head_dim, BLOCK_SIZE_N))
-        _fused_neighborhood_attention_grad_qk_kernel[grid_grad_q](
-            grad_qk_scores,
-            key,
-            grad_query,
-            grad_qk_scores.stride(0),
-            grad_qk_scores.stride(1),
-            grad_qk_scores.stride(2),
-            grad_qk_scores.stride(3),
-            key.stride(0),
-            key.stride(1),
-            key.stride(2),
-            key.stride(3),
-            grad_query.stride(0),
-            grad_query.stride(1),
-            grad_query.stride(2),
-            grad_query.stride(3),
+        grad_scores = _softmax_backward(
+            grad_attn.view(-1, seq_len), saved, BLOCK_SIZE_softmax, num_warps_softmax, multi_block_launch
+        ).view_as(attn_weights)
+        qk_grid = (batch_size * num_heads, tokens, tokens)
+        _qk_vjp[qk_grid](
+            vtc.Duplicated(query, grad_query),
+            vtc.Duplicated(key, grad_key),
+            vtc.DuplicatedNoNeed.from_seed(grad_scores),
+            vtc.Const(mask),
+            *query.stride(),
+            *key.stride(),
+            *grad_scores.stride(),
             batch_size,
             num_heads,
             seq_len,
             head_dim,
             scale,
-            BLOCK_SIZE_M,
-            BLOCK_SIZE_N,
-            BLOCK_SIZE_K,
+            ctx.kernel_size,
+            ctx.dilation,
+            block,
+            block,
+            block_k,
             num_stages,
             num_warps,
         )
-
-        grid_grad_k = (batch_size * num_heads, triton.cdiv(seq_len, BLOCK_SIZE_M), triton.cdiv(head_dim, BLOCK_SIZE_N))
-        _fused_neighborhood_attention_grad_k_kernel[grid_grad_k](
-            grad_qk_scores,
-            query,
-            grad_key,
-            grad_qk_scores.stride(0),
-            grad_qk_scores.stride(1),
-            grad_qk_scores.stride(2),
-            grad_qk_scores.stride(3),
-            query.stride(0),
-            query.stride(1),
-            query.stride(2),
-            query.stride(3),
-            grad_key.stride(0),
-            grad_key.stride(1),
-            grad_key.stride(2),
-            grad_key.stride(3),
-            batch_size,
-            num_heads,
-            seq_len,
-            head_dim,
-            scale,
-            BLOCK_SIZE_M,
-            BLOCK_SIZE_N,
-            BLOCK_SIZE_K,
-            num_stages,
-            num_warps,
-        )
-
-        grid_grad_v = (batch_size * num_heads, triton.cdiv(seq_len, BLOCK_SIZE_M), triton.cdiv(head_dim, BLOCK_SIZE_N))
-        _fused_neighborhood_attention_grad_v_kernel[grid_grad_v](
-            attn_weights,
-            grad_output,
-            grad_value,
-            attn_weights.stride(0),
-            attn_weights.stride(1),
-            attn_weights.stride(2),
-            attn_weights.stride(3),
-            grad_output.stride(0),
-            grad_output.stride(1),
-            grad_output.stride(2),
-            grad_output.stride(3),
-            grad_value.stride(0),
-            grad_value.stride(1),
-            grad_value.stride(2),
-            grad_value.stride(3),
-            batch_size,
-            num_heads,
-            seq_len,
-            head_dim,
-            BLOCK_SIZE_M,
-            BLOCK_SIZE_N,
-            BLOCK_SIZE_K,
-            num_stages,
-            num_warps,
-        )
-
         return grad_query, grad_key, grad_value, None, None, None
