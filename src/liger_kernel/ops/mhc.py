@@ -818,6 +818,13 @@ def mhc_post_res_bwd(
     if out_grad_hres is None:
         out_grad_hres = torch.zeros((N, HC, HC), device=x.device, dtype=torch.float32)
 
+    # The VJP keeps a full tile of all HC output seeds live while
+    # reducing the residual matrix. Limit the reverse tile to 32 values
+    # per thread for four streams, independent of the forward settings.
+    if block_n is None and block_c is None and num_warps is None:
+        block_c = min(256, triton.next_power_of_2(C))
+        num_warps = 4
+        block_n = min(32, max(1, 4096 // (HC * block_c)))
     block_n, block_c, num_warps, num_stages = _post_res_meta(C, block_n, block_c, num_warps, num_stages)
 
     grid = (triton.cdiv(N, block_n), triton.cdiv(C, block_c))
@@ -1060,14 +1067,22 @@ class LigerMHCPostResFunction(torch.autograd.Function):
         x_flat, f_flat, h_post_flat, h_res_flat = ctx.saved_tensors
         x_shape = ctx.x_shape
         N, HC, C = x_flat.shape
-        go = grad_out.view(-1, HC, C).to(torch.float32)
-
-        grad_x, grad_f, grad_hpost, grad_hres = mhc_post_res_bwd(x_flat, f_flat, h_post_flat, h_res_flat, go)
+        # Each activation has a single owner. Keep its original storage
+        # type while the reductions and coefficient gradients stay FP32.
+        grad_x, grad_f, grad_hpost, grad_hres = mhc_post_res_bwd(
+            x_flat,
+            f_flat,
+            h_post_flat,
+            h_res_flat,
+            grad_out.view(-1, HC, C),
+            out_grad_x=torch.empty_like(x_flat),
+            out_grad_f=torch.empty_like(f_flat),
+        )
 
         outer = x_shape[:-2]
         return (
-            grad_x.to(x_flat.dtype).view(*x_shape),
-            grad_f.to(f_flat.dtype).view(*outer, C),
+            grad_x.view(*x_shape),
+            grad_f.view(*outer, C),
             grad_hpost.view(*outer, HC),
             grad_hres.view(*outer, HC, HC),
         )
