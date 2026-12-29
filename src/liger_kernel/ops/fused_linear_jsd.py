@@ -5,12 +5,14 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from packaging.version import Version
 
 from liger_kernel.ops.utils import amp_custom_bwd
 from liger_kernel.ops.utils import amp_custom_fwd
 from liger_kernel.ops.utils import element_mul_kernel
+from liger_kernel.ops.utils import exp_excess
 from liger_kernel.ops.utils import expm1
 from liger_kernel.ops.utils import is_hip
 from liger_kernel.ops.utils import log1p
@@ -119,7 +121,8 @@ def _online_max_count_others(m, n, o, x, mask):
     # Online softmax denominator split as n * e^m (the entries at the max) + e^m * o (all others), so the log of it
     # keeps the others' mass when it is far below 1 (arXiv 2610.31642, Eq. 5).
     bm = tl.max(x, axis=0)
-    bn = tl.sum(tl.where(mask & (x == bm) & (bm > float("-inf")), 1.0, 0.0), axis=0)
+    # Keep the dependence on each of the tied maxima in the denominator.
+    bn = tl.sum(tl.where(mask & (x == bm) & (bm > float("-inf")), tl.exp(x - bm), 0.0), axis=0)
     bo = tl.sum(tl.where(mask & (x < bm), tl.exp(x - bm), 0.0), axis=0)
     new_m = tl.maximum(m, bm)
     old_scale = tl.where(m == float("-inf"), 0.0, tl.exp(m - new_m))
@@ -130,7 +133,7 @@ def _online_max_count_others(m, n, o, x, mask):
 
 
 @triton.jit
-def _logit_gap(zs, zt, s_max, t_max):
+def _logit_gap(zs, zt, s_max, t_max, s_count):
     # (zs - s_max) - (zt - t_max), carrying the exact rounding error of both subtractions so it keeps a small
     # student-teacher difference as well as independent shifts of either side
     delta = zs - zt
@@ -138,6 +141,9 @@ def _logit_gap(zs, zt, s_max, t_max):
     shift = s_max - t_max
     shift_err = tl.where(tl.abs(s_max) >= tl.abs(t_max), (s_max - shift) - t_max, s_max - (shift + t_max))
     gap = (delta - shift) + (delta_err - shift_err)
+    # The unique maximum minus itself is a constant. Writing it this way
+    # avoids cancellation in its adjoint on near-deterministic rows.
+    gap = tl.where((s_count == 1.0) & (zs == s_max), t_max - zt, gap)
     is_inf = (zs == float("-inf")) | (zt == float("-inf"))
     return tl.where(is_inf, tl.where(zs == zt, 0.0, zs - zt), gap)
 
@@ -155,14 +161,14 @@ def _log_mixture_ratio(log_ratio, log_w, log_w_other):
 
 @triton.jit
 def _jsd_kernel(
-    s_ptr,  # student logits, overwritten with the gradient
+    s_ptr,  # student logits
     t_ptr,  # teacher logits
     s_stride,
     t_stride,
     loss_ptr,
     label_ptr,
     n_non_ignore,
-    n_cols,
+    n_cols: tl.constexpr,
     log_beta,
     log1m_beta,
     ignore_index: tl.constexpr,
@@ -179,9 +185,6 @@ def _jsd_kernel(
 
     if HAS_LABEL:
         if tl.load(label_ptr + row) == ignore_index:
-            for start in range(0, n_cols, BLOCK_SIZE):
-                offsets = start + tl.arange(0, BLOCK_SIZE)
-                tl.store(s_ptr + offsets, 0.0, mask=offsets < n_cols)
             tl.store(loss_ptr + row, 0.0)
             return
 
@@ -191,12 +194,8 @@ def _jsd_kernel(
     t_m = float("-inf")
     t_n = 0.0
     t_o = 0.0
-    t_at_s_max = 0.0
     for start in range(0, n_cols, BLOCK_SIZE):
         offsets, mask, zs, zt = _load_logits(s_ptr, t_ptr, start, n_cols, BLOCK_SIZE)
-        block_argmax = tl.argmax(zs, axis=0)
-        block_t = tl.sum(tl.where(tl.arange(0, BLOCK_SIZE) == block_argmax, zt, 0.0), axis=0)
-        t_at_s_max = tl.where(tl.max(zs, axis=0) > s_m, block_t, t_at_s_max)
         s_m, s_n, s_o = _online_max_count_others(s_m, s_n, s_o, zs, mask)
         t_m, t_n, t_o = _online_max_count_others(t_m, t_n, t_o, zt, mask)
     s_log_z = tl.where(s_n == 1.0, log1p(s_o), tl.log(s_n + s_o))
@@ -208,7 +207,7 @@ def _jsd_kernel(
     for start in range(0, n_cols, BLOCK_SIZE):
         offsets, mask, zs, zt = _load_logits(s_ptr, t_ptr, start, n_cols, BLOCK_SIZE)
         p = tl.exp((zt - t_m) - t_log_z)
-        gap = _logit_gap(zs, zt, s_m, t_m)
+        gap = _logit_gap(zs, zt, s_m, t_m, s_n)
         has_p = mask & (p > 0.0)
         mean_gap += tl.sum(tl.where(has_p, p * gap, 0.0), axis=0)
         gap_max = tl.maximum(gap_max, tl.max(tl.where(has_p, gap, float("-inf")), axis=0))
@@ -216,71 +215,45 @@ def _jsd_kernel(
 
     # log(q / p) = gap - log_z_ratio. Near the teacher, log_z_ratio = mean_gap + log1p(sum p expm1(gap - mean_gap))
     # keeps its small part; elsewhere the two normalizers are far enough apart to subtract.
-    if (gap_max - mean_gap <= 0.5) & (mean_gap - gap_min <= 0.5):
-        excess = 0.0
-        for start in range(0, n_cols, BLOCK_SIZE):
-            offsets, mask, zs, zt = _load_logits(s_ptr, t_ptr, start, n_cols, BLOCK_SIZE)
-            p = tl.exp((zt - t_m) - t_log_z)
-            d = tl.minimum(_logit_gap(zs, zt, s_m, t_m) - mean_gap, 0.5)
-            excess += tl.sum(tl.where(mask & (p > 0.0), p * expm1(d), 0.0), axis=0)
-        loss = log1p(excess)
-        log_z_ratio = mean_gap + loss
-    else:
-        log_z_ratio = s_log_z - t_log_z
-        loss = log_z_ratio - mean_gap
-
-    # Reverse KL and JSD: the gradient is w * q * (h - E_q[h]) for h = log(q / p) or log(q / m). Shifting h by its
-    # value at the student's argmax keeps E_q[h] from cancelling at a dominant token (as in unslothai/unsloth-zoo#2079).
-    anchor = _logit_gap(s_m, t_at_s_max, s_m, t_m) - log_z_ratio
-    if MODE == 2:
-        anchor = _log_mixture_ratio(anchor, log_beta, log1m_beta)
-    centered_mean = 0.0
-    if MODE != 0:
-        loss = 0.0
-        for start in range(0, n_cols, BLOCK_SIZE):
-            offsets, mask, zs, zt = _load_logits(s_ptr, t_ptr, start, n_cols, BLOCK_SIZE)
-            q = tl.exp((zs - s_m) - s_log_z)
-            log_q_p = _logit_gap(zs, zt, s_m, t_m) - log_z_ratio
-            has_q = mask & (q > 0.0)
-            if MODE == 1:
-                h = log_q_p
-                loss += tl.sum(tl.where(has_q, q * h, 0.0), axis=0)
-            else:
-                p = tl.exp((zt - t_m) - t_log_z)
-                h = _log_mixture_ratio(log_q_p, log_beta, log1m_beta)
-                log_p_m = _log_mixture_ratio(-log_q_p, log1m_beta, log_beta)
-                loss += tl.exp(log1m_beta) * tl.sum(tl.where(has_q, q * h, 0.0), axis=0)
-                loss += tl.exp(log_beta) * tl.sum(tl.where(mask & (p > 0.0), p * log_p_m, 0.0), axis=0)
-            centered_mean += tl.sum(tl.where(has_q, q * (h - anchor), 0.0), axis=0)
-    scale = 1.0 / n_non_ignore
-    tl.store(loss_ptr + row, loss * scale)
-
-    u_sum = 0.0
+    near = (gap_max - mean_gap <= 0.5) & (mean_gap - gap_min <= 0.5)
+    # A loop nested in a data-dependent branch needs a conditional
+    # tape. Keep the accumulation unconditional and select the scalar
+    # normalizer afterwards. Bound the unused exponent on far rows.
+    excess = 0.0
     for start in range(0, n_cols, BLOCK_SIZE):
         offsets, mask, zs, zt = _load_logits(s_ptr, t_ptr, start, n_cols, BLOCK_SIZE)
-        q = tl.exp((zs - s_m) - s_log_z)
-        log_q_p = _logit_gap(zs, zt, s_m, t_m) - log_z_ratio
-        if MODE == 0:
-            # u = q - p as in the paper's soft_target_cross_entropy (Eq. 9): p * expm1(log(q / p)), and plain q - p
-            # where |log(q / p)| >= 1 so p rounding to 0 can't give 0 * inf. Written in place, projected below.
-            p = tl.exp((zt - t_m) - t_log_z)
-            grad = tl.where(tl.abs(log_q_p) < 1.0, p * expm1(log_q_p), q - p)
-            u_sum += tl.sum(tl.where(mask, grad, 0.0), axis=0)
-        else:
-            h = log_q_p if MODE == 1 else _log_mixture_ratio(log_q_p, log_beta, log1m_beta)
-            weight = 1.0 if MODE == 1 else tl.exp(log1m_beta)
-            grad = tl.where(mask & (q > 0.0), weight * q * ((h - anchor) - centered_mean), 0.0) * scale
-        tl.store(s_ptr + offsets, grad, mask=mask)
+        p = tl.exp((zt - t_m) - t_log_z)
+        d = tl.minimum(tl.maximum(_logit_gap(zs, zt, s_m, t_m, s_n) - mean_gap, -0.5), 0.5)
+        excess += tl.sum(tl.where(mask & (p > 0.0), p * expm1(d), 0.0), axis=0)
+    log_z_ratio = tl.where(near, mean_gap + log1p(excess), s_log_z - t_log_z)
 
-    if MODE == 0:
-        # g = u - q * sum(u), so the gradient sums to 0; q = u + p
-        for start in range(0, n_cols, BLOCK_SIZE):
-            offsets = start + tl.arange(0, BLOCK_SIZE)
-            mask = offsets < n_cols
-            u = tl.load(s_ptr + offsets, mask=mask, other=0.0)
-            zt = tl.load(t_ptr + offsets, mask=mask, other=float("-inf"))
-            p = tl.exp((zt - t_m) - t_log_z)
-            tl.store(s_ptr + offsets, (u - (u + p) * u_sum) * scale, mask=mask)
+    # When the two distributions nearly agree, evaluate KL(a||b) as
+    # sum a * (exp(d) - 1 - d) where d = log(b/a). The extra mass b-a
+    # sums to zero, leaving an expression quadratic in d at a match.
+    loss = 0.0
+    for start in range(0, n_cols, BLOCK_SIZE):
+        offsets, mask, zs, zt = _load_logits(s_ptr, t_ptr, start, n_cols, BLOCK_SIZE)
+        p = tl.exp((zt - t_m) - t_log_z)
+        centered = tl.where((s_n == 1.0) & (zs == s_m), 0.0, zs - s_m)
+        q = tl.exp(centered - s_log_z)
+        log_q_p = _logit_gap(zs, zt, s_m, t_m, s_n) - log_z_ratio
+        if MODE == 0:
+            term = tl.where(near, exp_excess(tl.minimum(log_q_p, 1.0)), -log_q_p)
+            loss += tl.sum(tl.where(mask & (p > 0.0), p * term, 0.0), axis=0)
+        elif MODE == 1:
+            term = tl.where(near, exp_excess(tl.minimum(-log_q_p, 1.0)), log_q_p)
+            loss += tl.sum(tl.where(mask & (q > 0.0), q * term, 0.0), axis=0)
+        else:
+            h = _log_mixture_ratio(log_q_p, log_beta, log1m_beta)
+            k = _log_mixture_ratio(-log_q_p, log1m_beta, log_beta)
+            student = tl.where(near, exp_excess(tl.minimum(-h, 1.0)), h)
+            teacher = tl.where(near, exp_excess(tl.minimum(-k, 1.0)), k)
+            loss += tl.exp(log1m_beta) * tl.sum(tl.where(mask & (q > 0.0), q * student, 0.0), axis=0)
+            loss += tl.exp(log_beta) * tl.sum(tl.where(mask & (p > 0.0), p * teacher, 0.0), axis=0)
+    tl.store(loss_ptr + row, loss / n_non_ignore)
+
+
+_jsd_reverse = vtc.autodiff(_jsd_kernel, fast_math=True, zeroed_grad_args=("s_ptr",))
 
 
 def fused_linear_jsd_forward(
@@ -369,13 +342,14 @@ def fused_linear_jsd_forward(
         teacher_logits_chunk = teacher_logits_chunk / temperature
         n_rows = end_idx - start_idx
         loss_chunk = torch.empty(n_rows, dtype=torch.float32, device=device)
-        _jsd_kernel[(n_rows,)](
-            student_logits_chunk,
-            teacher_logits_chunk,
+        grad_logits = torch.zeros_like(student_logits_chunk)
+        _jsd_reverse[(n_rows,)](
+            vtc.Duplicated(student_logits_chunk, grad_logits),
+            vtc.Const(teacher_logits_chunk),
             student_logits_chunk.stride(0),
             teacher_logits_chunk.stride(0),
-            loss_chunk,
-            shift_labels[start_idx:end_idx] if has_label else loss_chunk,
+            vtc.Duplicated(loss_chunk, torch.ones_like(loss_chunk)),
+            vtc.Const(shift_labels[start_idx:end_idx]) if has_label else None,
             n_non_ignore,
             V,
             log_beta,
@@ -387,7 +361,8 @@ def fused_linear_jsd_forward(
             num_warps=16 if not is_hip() else 8,
         )
         total_loss = total_loss + loss_chunk.sum()
-        student_logits_chunk = student_logits_chunk / temperature
+        student_logits_chunk = grad_logits / temperature
+        del grad_logits
         # now we traverse back to grad w.r.t. input to `lm_head` and grad
         # w.r.t. `lm_head` which should be computed in original dtype
         student_logits_chunk = student_logits_chunk.to(dtype)
