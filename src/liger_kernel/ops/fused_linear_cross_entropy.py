@@ -215,6 +215,9 @@ def fused_linear_cross_entropy_forward(
             token_accuracy_1d_slice = token_accuracy_1d[start_idx:end_idx] if return_token_accuracy else None
             predicted_tokens_1d_slice = predicted_tokens_1d[start_idx:end_idx] if return_predicted_tokens else None
             block_size = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
+            # Small vocabulary tiles need only four warps to reduce
+            # the joint loss and logits gradient.
+            compact = input_requires_grad and block_size <= 2048 and not is_hip()
 
             grad_logits_chunk = launch_cross_entropy(
                 (end_idx - start_idx,),
@@ -246,7 +249,8 @@ def fused_linear_cross_entropy_forward(
                 HAS_SOFTCAPPING=softcap is not None,
                 HAS_GRADIENTS=input_requires_grad,
                 BLOCK_SIZE=block_size,
-                num_warps=32 if not is_hip() else 16,
+                num_warps=4 if compact else (16 if is_hip() else 32),
+                num_stages=1 if compact else 3,
             )
         else:
             ce_args = (
