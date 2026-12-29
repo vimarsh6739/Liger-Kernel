@@ -159,14 +159,15 @@ def poly_norm_backward(dY, X, W, B, RSTD, eps, BLOCK_SIZE, num_warps, in_place):
         dy.stride(0),
         vtc.Duplicated(X, dx),
         X.stride(0),
-        vtc.Duplicated(W.float(), dw),
-        vtc.Duplicated(B.float(), db),
+        vtc.Duplicated(W, dw),
+        vtc.Duplicated(B, db),
         vtc.Const(RSTD),
         RSTD.stride(0),
         X.shape[1],
         eps,
         BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=num_warps,
+        num_warps=4 if BLOCK_SIZE == 4096 else num_warps,
+        num_stages=1,
     )
     if in_place:
         dx = dy.copy_(dx)
