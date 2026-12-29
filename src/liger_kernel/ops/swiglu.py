@@ -1,6 +1,7 @@
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 # torch.distributed.tensor is a lazy submodule on torch 2.12+; bind it once at
 # import so downstream ``torch.distributed.tensor.DTensor`` /
@@ -50,7 +51,11 @@ def _swiglu_tile_settings(n_cols):
 
 @triton.jit
 def silu(x):
-    return x * tl.sigmoid(x)
+    # Bound the exponential in both directions. Differentiating
+    # 1 / (1 + exp(-x)) directly can give 0 * inf for large negative gates.
+    positive = x >= 0.0
+    z = tl.exp(tl.where(positive, -x, x))
+    return x * (tl.where(positive, 1.0, z) / (z + 1.0))
 
 
 # NOTE on `gate_multiplier.to(tl.float32)` below: scalar kernel params are
@@ -63,7 +68,14 @@ def silu(x):
 
 @triton.jit
 def _swiglu_forward_kernel(
-    a_ptr, b_ptr, c_ptr, stride, gate_multiplier, n_cols: tl.constexpr, BLOCK_SIZE: tl.constexpr
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    stride,
+    gate_multiplier,
+    n_cols: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    ROUND_GATE: tl.constexpr = True,
 ):
     program_id = tl.program_id(0).to(tl.int64)
 
@@ -76,44 +88,24 @@ def _swiglu_forward_kernel(
     mask = col_offsets < n_cols
 
     # sigmoid requires type float32
-    a_row = tl.load(a_ptr + col_offsets, mask=mask, other=0).to(tl.float32) * gate_multiplier.to(tl.float32)
+    a_row = tl.load(a_ptr + col_offsets, mask=mask, other=0).to(tl.float32)
+    if gate_multiplier is not None:
+        a_row *= gate_multiplier.to(tl.float32)
     b_row = tl.load(b_ptr + col_offsets, mask=mask, other=0)
-    c_row = silu(a_row).cast(b_row.dtype) * b_row
+    gate = silu(a_row)
+    if ROUND_GATE:
+        gate = gate.to(b_row.dtype)
+    c_row = gate * b_row
     tl.store(c_ptr + col_offsets, c_row, mask=mask)
 
 
+_swiglu_vjp = vtc.autodiff(_swiglu_forward_kernel, fast_math=True, zeroed_grad_args=("a_ptr", "b_ptr"))
+
+
 @triton.jit
-def _swiglu_backward_kernel(
-    dc_ptr, a_ptr, b_ptr, stride, gate_multiplier, n_cols: tl.constexpr, BLOCK_SIZE: tl.constexpr
+def _swiglu_forward_kernel_tiled(
+    a_ptr, b_ptr, c_ptr, stride, gate_multiplier, n_cols, BLOCK_SIZE: tl.constexpr, ROUND_GATE: tl.constexpr = True
 ):
-    program_id = tl.program_id(0).to(tl.int64)
-
-    # locate start index
-    dc_ptr += program_id * stride
-    a_ptr += program_id * stride
-    b_ptr += program_id * stride
-
-    col_offsets = tl.arange(0, BLOCK_SIZE)
-    mask = col_offsets < n_cols
-
-    dc_row = tl.load(dc_ptr + col_offsets, mask=mask, other=0)
-    # sigmoid requires type float32
-    a_row = tl.load(a_ptr + col_offsets, mask=mask, other=0).to(tl.float32) * gate_multiplier.to(tl.float32)
-    b_row = tl.load(b_ptr + col_offsets, mask=mask, other=0)
-
-    # recomputation to save memory. a_row already holds a * gate_multiplier.
-    sig_a = tl.sigmoid(a_row)
-    silu_a = a_row * sig_a
-    db_row = dc_row * silu_a
-    # chain rule pulls an extra factor of gate_multiplier through the pre-activation scaling
-    da_row = dc_row * (silu_a * (1 - sig_a) + sig_a) * b_row * gate_multiplier.to(tl.float32)
-
-    tl.store(a_ptr + col_offsets, da_row, mask=mask)
-    tl.store(b_ptr + col_offsets, db_row, mask=mask)
-
-
-@triton.jit
-def _swiglu_forward_kernel_tiled(a_ptr, b_ptr, c_ptr, stride, gate_multiplier, n_cols, BLOCK_SIZE: tl.constexpr):
     # Blackwell path: 2D grid -- axis 0 selects the row, axis 1 the column tile.
     program_id = tl.program_id(0).to(tl.int64)
     col_tile = tl.program_id(1)
@@ -127,40 +119,18 @@ def _swiglu_forward_kernel_tiled(a_ptr, b_ptr, c_ptr, stride, gate_multiplier, n
     mask = col_offsets < n_cols
 
     # sigmoid requires type float32
-    a_row = tl.load(a_ptr + col_offsets, mask=mask, other=0).to(tl.float32) * gate_multiplier.to(tl.float32)
+    a_row = tl.load(a_ptr + col_offsets, mask=mask, other=0).to(tl.float32)
+    if gate_multiplier is not None:
+        a_row *= gate_multiplier.to(tl.float32)
     b_row = tl.load(b_ptr + col_offsets, mask=mask, other=0)
-    c_row = silu(a_row).cast(b_row.dtype) * b_row
+    gate = silu(a_row)
+    if ROUND_GATE:
+        gate = gate.to(b_row.dtype)
+    c_row = gate * b_row
     tl.store(c_ptr + col_offsets, c_row, mask=mask)
 
 
-@triton.jit
-def _swiglu_backward_kernel_tiled(dc_ptr, a_ptr, b_ptr, stride, gate_multiplier, n_cols, BLOCK_SIZE: tl.constexpr):
-    # Blackwell path: 2D grid -- axis 0 selects the row, axis 1 the column tile.
-    program_id = tl.program_id(0).to(tl.int64)
-    col_tile = tl.program_id(1)
-
-    # locate start index (row base; column offset added below)
-    dc_ptr += program_id * stride
-    a_ptr += program_id * stride
-    b_ptr += program_id * stride
-
-    col_offsets = col_tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = col_offsets < n_cols
-
-    dc_row = tl.load(dc_ptr + col_offsets, mask=mask, other=0)
-    # sigmoid requires type float32
-    a_row = tl.load(a_ptr + col_offsets, mask=mask, other=0).to(tl.float32) * gate_multiplier.to(tl.float32)
-    b_row = tl.load(b_ptr + col_offsets, mask=mask, other=0)
-
-    # recomputation to save memory. a_row already holds a * gate_multiplier.
-    sig_a = tl.sigmoid(a_row)
-    silu_a = a_row * sig_a
-    db_row = dc_row * silu_a
-    # chain rule pulls an extra factor of gate_multiplier through the pre-activation scaling
-    da_row = dc_row * (silu_a * (1 - sig_a) + sig_a) * b_row * gate_multiplier.to(tl.float32)
-
-    tl.store(a_ptr + col_offsets, da_row, mask=mask)
-    tl.store(b_ptr + col_offsets, db_row, mask=mask)
+_swiglu_vjp_tiled = vtc.autodiff(_swiglu_forward_kernel_tiled, fast_math=True, zeroed_grad_args=("a_ptr", "b_ptr"))
 
 
 def swiglu_forward(a, b, gate_multiplier: float = 1.0):
@@ -182,9 +152,10 @@ def swiglu_forward(a, b, gate_multiplier: float = 1.0):
                 b,
                 c,
                 c.stride(-2),
-                float(gate_multiplier),
+                None if gate_multiplier == 1 else float(gate_multiplier),
                 n_cols,
                 BLOCK_SIZE=BLOCK_SIZE,
+                ROUND_GATE=True,
                 num_warps=num_warps,
             )
         return a, b, c.view(*ori_shape)
@@ -197,51 +168,43 @@ def swiglu_forward(a, b, gate_multiplier: float = 1.0):
             b,
             c,
             c.stride(-2),
-            float(gate_multiplier),
+            None if gate_multiplier == 1 else float(gate_multiplier),
             n_cols=n_cols,
             BLOCK_SIZE=BLOCK_SIZE,
+            ROUND_GATE=True,
             num_warps=num_warps,
         )
     return a, b, c.view(*ori_shape)
 
 
 def swiglu_backward(a, b, dc, gate_multiplier: float = 1.0):
-    ori_shape = dc.shape
-    n_cols = ori_shape[-1]
-    dc = dc.view(-1, n_cols)
-    n_rows = dc.shape[0]
-
+    n_cols = dc.shape[-1]
+    rows = dc.view(-1, n_cols)
+    # The saved activations may still be needed by a retained graph.
+    da, db = torch.zeros_like(a), torch.zeros_like(b)
     if _should_tile(n_cols):
-        # Blackwell (B200), wide rows: column-tiled 2D grid for higher SM occupancy.
-        BLOCK_SIZE, num_warps = _swiglu_tile_settings(n_cols)
-        grid = (n_rows, triton.cdiv(n_cols, BLOCK_SIZE))
-        with device_context(a.device):
-            _swiglu_backward_kernel_tiled[grid](
-                dc,
-                a,
-                b,
-                dc.stride(-2),
-                float(gate_multiplier),
-                n_cols,
-                BLOCK_SIZE=BLOCK_SIZE,
-                num_warps=num_warps,
-            )
-        return a.view(*ori_shape), b.view(*ori_shape)
-
-    BLOCK_SIZE, num_warps = calculate_settings(n_cols)
-
+        block, warps = _swiglu_tile_settings(n_cols)
+        grid = (rows.shape[0], triton.cdiv(n_cols, block))
+        vjp = _swiglu_vjp_tiled
+    else:
+        block, warps = calculate_settings(n_cols)
+        grid = (rows.shape[0],)
+        vjp = _swiglu_vjp
     with device_context(a.device):
-        _swiglu_backward_kernel[(n_rows,)](
-            dc,
-            a,
-            b,
-            dc.stride(-2),
-            float(gate_multiplier),
+        vjp[grid](
+            vtc.Duplicated(a, da),
+            vtc.Duplicated(b, db),
+            vtc.DuplicatedNoNeed.from_seed(rows),
+            rows.stride(0),
+            None if gate_multiplier == 1 else float(gate_multiplier),
             n_cols=n_cols,
-            BLOCK_SIZE=BLOCK_SIZE,
-            num_warps=num_warps,
+            BLOCK_SIZE=block,
+            # Like Liger's handwritten backward, evaluate SiLU and its
+            # product in FP32 and round only the two gradient stores.
+            ROUND_GATE=False,
+            num_warps=warps,
         )
-    return a.view(*ori_shape), b.view(*ori_shape)
+    return da.view_as(dc), db.view_as(dc)
 
 
 class LigerSiLUMulFunction(torch.autograd.Function):

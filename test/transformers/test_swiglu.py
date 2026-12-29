@@ -272,6 +272,19 @@ def test_correctness_mixtralexperts(bsz, seq_len, hidden_size, intermediate_size
     _assert_close(x1.grad, x2.grad, "x.grad")
 
 
+def test_swiglu_extreme_gates():
+    gate = torch.tensor([[-128.0, -48.0, -0.5, 0.0, 0.5, 48.0, 128.0]], device=device, requires_grad=True)
+    up = torch.full_like(gate, 1.5, requires_grad=True)
+    seed = torch.arange(1, 8, device=device, dtype=gate.dtype)[None, :]
+    result = LigerSiLUMulFunction.apply(gate, up)
+    expected = torch.nn.functional.silu(gate.double()) * up.double()
+    actual_grads = torch.autograd.grad(result, (gate, up), seed)
+    ref_grads = torch.autograd.grad(expected, (gate, up), seed.double())
+    torch.testing.assert_close(result, expected.float(), rtol=1e-5, atol=1e-36)
+    for actual, ref in zip(actual_grads, ref_grads):
+        torch.testing.assert_close(actual, ref, rtol=1e-5, atol=1e-36)
+
+
 def test_transformers_swiglu_preserves_legacy_function(monkeypatch):
     import liger_kernel.transformers.swiglu as swiglu_module
 
@@ -706,7 +719,7 @@ def test_dtensor_liger_silumul(
     ],
 )
 def test_swiglu_blackwell_tiled_matches_original(monkeypatch, n_rows, n_cols, gate_multiplier, dtype):
-    """The Blackwell column-tiled path must be bit-for-bit identical to the one-row kernel.
+    """Check the Blackwell and single-row gradients against the same FP64 SiLU.
 
     The dispatch normally only fires on SM 10.x, so CI never reaches it. The tiled kernels
     use no Blackwell-only instructions, so we force the gate on and compare against the
@@ -735,10 +748,16 @@ def test_swiglu_blackwell_tiled_matches_original(monkeypatch, n_rows, n_cols, ga
     assert swiglu_ops._should_tile(n_cols)
     c_tiled, da_tiled, db_tiled = run()
 
-    # Launch-geometry change only -> require exact equality (the PR's headline claim).
     torch.testing.assert_close(c_tiled, c_ref, rtol=0, atol=0)
-    torch.testing.assert_close(da_tiled, da_ref, rtol=0, atol=0)
-    torch.testing.assert_close(db_tiled, db_ref, rtol=0, atol=0)
+    # Different tile sizes permit different FMA contractions. Check both
+    # derivatives directly against FP64, including near the SiLU minimum.
+    gate = a.double().requires_grad_()
+    up = b.double().requires_grad_()
+    output = torch.nn.functional.silu(gate * gate_multiplier) * up
+    expected = torch.autograd.grad(output, (gate, up), dc.double())
+    for da, db in ((da_ref, db_ref), (da_tiled, db_tiled)):
+        for grad, ref in zip((da, db), expected):
+            torch.testing.assert_close(grad, ref.to(dtype))
 
 
 @pytest.mark.parametrize(
