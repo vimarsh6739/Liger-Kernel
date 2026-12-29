@@ -1,28 +1,14 @@
-import math
-import operator
-
 import torch
 import triton
 import triton.language as tl
+import vtc
+
+from triton.language.math import rsqrt
 
 from liger_kernel.ops.utils import calculate_settings
-from liger_kernel.ops.utils import compare_version
 from liger_kernel.ops.utils import ensure_contiguous
-from liger_kernel.ops.utils import get_npu_core_count
 from liger_kernel.ops.utils import set_large_grf_mode
 from liger_kernel.ops.utils import torch_to_triton_dtype
-from liger_kernel.utils import is_npu_available
-
-if compare_version("triton", operator.ge, "3.0.0") and not is_npu_available():
-    try:
-        # typical import path with dispatch available
-        from triton.language.extra.libdevice import rsqrt
-    except ModuleNotFoundError:
-        # for working with NGC containers
-        from triton.language.extra.cuda.libdevice import rsqrt
-else:
-    from triton.language.math import rsqrt
-
 
 _CASTING_MODE_NONE: tl.constexpr = tl.constexpr(-1)
 _CASTING_MODE_LLAMA: tl.constexpr = tl.constexpr(0)
@@ -48,6 +34,8 @@ def _fused_add_rms_norm_forward_kernel(
     offset,
     casting_mode: tl.constexpr,  # constexpr so the `if` blocks can be optimized out
     BLOCK_SIZE: tl.constexpr,
+    WEIGHT_DTYPE: tl.constexpr = None,
+    PARTS: tl.constexpr = 1,
 ):
     """
     This kernel computes the following:
@@ -71,15 +59,17 @@ def _fused_add_rms_norm_forward_kernel(
     Y_ptr += row_idx * Y_row_stride
     S_ptr += row_idx * S_row_stride
     X_ptr += row_idx * X_row_stride
-    R_ptr += row_idx * R_row_stride
     RSTD_ptr += row_idx * RSTD_row_stride
 
     X_row = tl.load(X_ptr + col_offsets, mask=mask, other=0)
-    R_row = tl.load(R_ptr + col_offsets, mask=mask, other=0)
-    S_row = X_row + R_row
-    tl.store(S_ptr + col_offsets, S_row, mask=mask)
+    if R_ptr is None:
+        # The reverse launch already has the residual sum from forward.
+        S_row = X_row
+    else:
+        R_row = tl.load(R_ptr + row_idx * R_row_stride + col_offsets, mask=mask, other=0)
+        S_row = X_row + R_row
     S_row_dtype = S_row.dtype
-    W_row = tl.load(W_ptr + col_offsets, mask=mask, other=0)
+    W_row = tl.load(W_ptr + (row_idx % PARTS) * n_cols + col_offsets, mask=mask, other=0)
 
     # On Llama, only rstd is computed on fp32
     if casting_mode == _CASTING_MODE_LLAMA:
@@ -90,6 +80,9 @@ def _fused_add_rms_norm_forward_kernel(
         W_row = W_row.to(tl.float32)
         S_row = S_row.to(tl.float32)
 
+    # Store the same sum after promotion. The residual cotangent then
+    # combines with the normalization cotangent before rounding to dX.
+    tl.store(S_ptr + col_offsets, S_row, mask=mask)
     if casting_mode == _CASTING_MODE_NONE:
         eps = tl.cast(eps, S_row_dtype)
         offset = tl.cast(offset, S_row_dtype)
@@ -112,7 +105,11 @@ def _fused_add_rms_norm_forward_kernel(
     if casting_mode == _CASTING_MODE_LLAMA:
         S_row = S_row.to(S_row_dtype)
 
-    Y_row = S_row * (offset + W_row)
+    weight = offset + W_row
+    if WEIGHT_DTYPE is not None and casting_mode == _CASTING_MODE_LLAMA:
+        # The FP32 shadow must not promote the Llama multiply in reverse.
+        weight = weight.to(WEIGHT_DTYPE)
+    Y_row = S_row * weight
 
     if casting_mode == _CASTING_MODE_GEMMA:
         Y_row = Y_row.to(S_row_dtype)
@@ -120,105 +117,9 @@ def _fused_add_rms_norm_forward_kernel(
     tl.store(Y_ptr + col_offsets, Y_row, mask=mask)
 
 
-@triton.jit
-def _fused_add_rms_norm_backward_kernel(
-    dY_ptr,
-    dY_row_stride,
-    dS_out_ptr,
-    dS_out_row_stride,
-    dX_ptr,
-    dX_row_stride,
-    X_ptr,
-    X_row_stride,
-    X_dtype: tl.constexpr,
-    W_ptr,
-    W_row_stride,
-    RSTD_ptr,
-    RSTD_row_stride,
-    dW_ptr,
-    dW_row_stride,
-    n_rows,
-    n_cols,
-    offset,
-    rows_per_program: tl.constexpr,
-    casting_mode: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    has_dS_out: tl.constexpr,
-    COMPUTE_DW: tl.constexpr = True,
-):
-    """
-    This kernel is adapted from the rms_norm backward kernel, and is adapted to support the residual
-    addition in the backward pass. For the following code pattern:
-    1. hidden_states = residual + hidden_states
-    2. residual = hidden_states
-    3. hidden_states = rmsnorm(hidden_states)
-
-    The gradient of hidden_states and residual comes out be exactly same. The value of this gradient is
-    the sum of the gradient of the hidden_states in step 3 and the gradient of the residual in step 2.
-
-    The backward pass computation logic is same as the rms_norm backward kernel, except that the gradient
-    of the hidden_states in step 3 and the gradient of the residual in step 2 are summed up.
-
-    NOTE: The computation order below is intentionally structured to reduce register pressure.
-    dW is accumulated before computing dX so the compiler can reuse dY_row's registers for m.
-    The dX formula is factored as `rstd * m + c * X` (c is a scalar) to minimize live vectors.
-    """
-
-    row_block_id = tl.program_id(0).to(tl.int64)
-    row_start = row_block_id * rows_per_program
-    row_end = min((row_block_id + 1) * rows_per_program, n_rows)
-    col_offsets = tl.arange(0, BLOCK_SIZE)
-    mask = col_offsets < n_cols
-
-    if COMPUTE_DW:
-        dW_row = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
-
-    W_row = tl.load(W_ptr + col_offsets, mask=mask, other=0.0)
-    W_row = W_row + tl.cast(offset, tl.float32)
-
-    for row_idx in range(row_start, row_end):
-        dy_base = dY_ptr + row_idx * dY_row_stride
-        dx_base = dX_ptr + row_idx * dX_row_stride
-        x_base = X_ptr + row_idx * X_row_stride
-        rstd_base = RSTD_ptr + row_idx * RSTD_row_stride
-
-        dY_row = tl.load(dy_base + col_offsets, mask=mask, other=0.0)
-        X_row = tl.load(x_base + col_offsets, mask=mask, other=0.0)
-        rstd_row = tl.load(rstd_base)
-
-        X_row = X_row.to(tl.float32)
-
-        # Calculate the gradient of W first to reduce peak register liveness
-        if COMPUTE_DW:
-            if casting_mode == _CASTING_MODE_LLAMA:
-                dW_row += dY_row * (X_row * rstd_row).to(X_dtype)
-            else:
-                # here X_row is already in fp32 (see previous cast)
-                dW_row += dY_row * (X_row * rstd_row)
-
-        # Different backward graphs for different casting modes
-        if casting_mode == _CASTING_MODE_LLAMA:
-            m = (dY_row * W_row).to(tl.float32)
-        elif casting_mode == _CASTING_MODE_GEMMA:
-            dY_row = dY_row.to(tl.float32)
-            m = dY_row * W_row
-        else:
-            m = dY_row * W_row
-
-        # dX = rstd * m - (rstd^3 / n_cols) * dot(m, X) * X + dS_out
-        dot = tl.sum(m * X_row, axis=0)
-        c = -(1.0 / n_cols) * rstd_row * rstd_row * rstd_row * dot
-        dX_row = rstd_row * m + c * X_row
-
-        if has_dS_out:
-            ds_base = dS_out_ptr + row_idx * dS_out_row_stride
-            dS_out_row = tl.load(ds_base + col_offsets, mask=mask, other=0.0)
-            dX_row += dS_out_row
-
-        tl.store(dx_base + col_offsets, dX_row.to(X_dtype), mask=mask)
-
-    if COMPUTE_DW:
-        tl.store(dW_ptr + row_block_id * dW_row_stride + col_offsets, dW_row, mask=mask)
+_fused_add_rms_norm_vjp = vtc.autodiff(
+    _fused_add_rms_norm_forward_kernel, fast_math=True, zeroed_grad_args=("X_ptr",), saved_output_args=("RSTD_ptr",)
+)
 
 
 _str_to_casting_mode = {
@@ -278,6 +179,8 @@ def fused_add_rms_norm_forward(X, R, W, eps, offset, casting_mode):
         offset,
         casting_mode,
         BLOCK_SIZE=BLOCK_SIZE,
+        WEIGHT_DTYPE=None,
+        PARTS=1,
         num_warps=num_warps,
         num_stages=num_stages,
         **kernel_args,  # XPU-specific optimization
@@ -287,77 +190,45 @@ def fused_add_rms_norm_forward(X, R, W, eps, offset, casting_mode):
 
 
 def fused_add_rms_norm_backward(
-    dY, dS_out, S, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warps, num_stages, in_place, needs_dw=None
+    dY, dS_out, S, W, RSTD, eps, offset, casting_mode, BLOCK_SIZE, num_warps, num_stages, in_place, needs_dw
 ):
-    shape = dY.shape
-    dim = shape[-1]
-    dY = dY.view(-1, dim)
-    dS_out = dS_out.view(-1, dim)
-    S = S.view(-1, dim)
-    n_rows, n_cols = dY.shape
-
-    compute_dw = True if needs_dw is None else needs_dw
-
-    sm_count = 1
-    if S.device.type == "cuda":
-        sm_count = torch.cuda.get_device_properties(S.device).multi_processor_count
-    elif S.device.type == "xpu":
-        sm_count = torch.xpu.get_device_properties(S.device).gpu_eu_count
-    elif S.device.type == "npu":
-        sm_count = get_npu_core_count()
-
-    # fp32 for numerical stability especially.
-    _dW = torch.empty((sm_count, n_cols), dtype=torch.float32, device=W.device) if compute_dw else None
-
-    if n_cols > BLOCK_SIZE:
-        raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
-    rows_per_program = math.ceil(n_rows / sm_count)
-    grid = (sm_count,)
-
-    if in_place is True:
-        dX = dY
-    else:
-        dX = torch.empty_like(dY)
-
-    # XPU-specific optimization
-    kernel_args = {}
-    if S.device.type == "xpu":
-        set_large_grf_mode(kernel_args)
-
-    # TODO: add _block_fused_add_rms_norm_backward_kernel
-    _fused_add_rms_norm_backward_kernel[grid](
-        dY,
-        dY.stride(0),
-        dS_out,
-        dS_out.stride(0),
-        dX,
-        dX.stride(0),
-        S,
-        S.stride(0),
-        torch_to_triton_dtype[S.dtype],
-        W,
+    # Differentiate S -> (RMSNorm(S), S) with both incoming cotangents.
+    # Since S = X + R, the two input gradients are the same tensor.
+    s = S.view(-1, S.shape[-1])
+    dy = dY.view_as(s)
+    seed = dS_out.view_as(s) if dS_out is not None else torch.zeros_like(s)
+    ds = torch.zeros_like(s)
+    # Bound the length of each FP32 atomic sum for tall matrices.
+    parts = min(128, triton.cdiv(s.shape[0], 64)) if needs_dw else 1
+    weights = W.float().expand(parts, -1).contiguous() if needs_dw else W
+    dw = torch.zeros_like(weights) if needs_dw else None
+    _fused_add_rms_norm_vjp[(s.shape[0],)](
+        vtc.DuplicatedNoNeed.from_seed(dy),
+        dy.stride(0),
+        vtc.DuplicatedNoNeed.from_seed(seed),
+        seed.stride(0),
+        vtc.Duplicated(s, ds),
+        s.stride(0),
+        None,
+        0,
+        vtc.Duplicated(weights, dw) if needs_dw else vtc.Const(W),
         W.stride(0),
-        RSTD,
+        vtc.Const(RSTD),
         RSTD.stride(0),
-        _dW,
-        _dW.stride(0) if compute_dw else 0,
-        n_rows,
-        n_cols,
+        s.shape[1],
+        eps,
         offset,
-        rows_per_program,
         casting_mode,
+        WEIGHT_DTYPE=torch_to_triton_dtype[W.dtype] if W is not None else None,
+        PARTS=parts,
         BLOCK_SIZE=BLOCK_SIZE,
         num_warps=num_warps,
         num_stages=num_stages,
-        has_dS_out=dS_out is not None,
-        COMPUTE_DW=compute_dw,
-        **kernel_args,  # XPU-specific optimization
     )
-
-    dX = dX.view(*shape)
-    dW = _dW.sum(dim=0).to(W.dtype) if compute_dw else None
-
-    return dX, dX, dW  # dR is equal to dX
+    dx = ds.view_as(dY)
+    if in_place:
+        dx = dY.copy_(dx)
+    return dx, dx, dw.sum(0).to(W.dtype) if needs_dw else None
 
 
 class LigerFusedAddRMSNormFunction(torch.autograd.Function):
@@ -397,6 +268,7 @@ class LigerFusedAddRMSNormFunction(torch.autograd.Function):
         Y, S, RSTD, BLOCK_SIZE, num_warps, num_stages, casting_mode = fused_add_rms_norm_forward(
             X, R, W, eps, offset, casting_mode
         )
+        ctx.eps = eps
         ctx.offset = offset
         ctx.casting_mode = casting_mode
         ctx.in_place = in_place
@@ -420,6 +292,7 @@ class LigerFusedAddRMSNormFunction(torch.autograd.Function):
             S,
             W,
             RSTD,
+            ctx.eps,
             ctx.offset,
             ctx.casting_mode,
             ctx.BLOCK_SIZE,
@@ -429,4 +302,4 @@ class LigerFusedAddRMSNormFunction(torch.autograd.Function):
             needs_dw=needs_dw,
         )
 
-        return dX, dR, dW, None, None, None, None, None
+        return dX, dR, dW, None, None, None, None
