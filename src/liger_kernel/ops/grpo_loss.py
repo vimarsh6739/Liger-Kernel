@@ -4,6 +4,7 @@ import triton.language as tl
 import vtc
 
 from liger_kernel.ops.utils import exp_excess
+from liger_kernel.ops.utils import saved_target_nll
 from liger_kernel.ops.utils import target_nll
 
 # Loss type constants for Triton constexpr branching
@@ -26,19 +27,28 @@ _str_to_loss_type = {
 
 
 @triton.jit
-def _selected_logp(LOGITS, idx, SHIFT_LOGITS, TEMPERATURE: tl.constexpr, N: tl.constexpr, BLOCK_N: tl.constexpr):
+def _selected_logp(LOGITS, idx, SAVED_LOGP, TEMPERATURE: tl.constexpr, N: tl.constexpr, BLOCK_N: tl.constexpr):
+    if SAVED_LOGP is not None:
+        # The selected log probability and logit give a constant LSE
+        # shift. Take the active target out of the same row as the other
+        # logits so each program has a single gradient writer per lane.
+        logp = tl.load(SAVED_LOGP)
+        shift = vtc.stop_gradient(tl.load(LOGITS + idx).to(tl.float32) / TEMPERATURE) - logp
+        target = 0.0
+        tail = 0.0
+        for start in range(0, N, BLOCK_N):
+            cols = start + tl.arange(0, BLOCK_N)
+            logits = tl.load(LOGITS + cols, mask=cols < N, other=float("-inf")).to(tl.float32) / TEMPERATURE
+            target += tl.sum(tl.where(cols == idx, logits, 0.0))
+            tail += tl.sum(tl.where(cols != idx, tl.exp(logits - shift), 0.0))
+        return -saved_target_nll(target, tail, -logp)
+
     m_i = float("-inf")
     l_others = 0.0
     for start in range(0, N, BLOCK_N):
         cols = start + tl.arange(0, BLOCK_N)
         logits = tl.load(LOGITS + cols, mask=cols < N, other=float("-inf")).to(tl.float32) / TEMPERATURE
-        # The row shift cancels in target_nll. Use a passive alias when
-        # generating its VJP so it contributes no rounding error at the max.
-        if SHIFT_LOGITS is None:
-            shift = logits
-        else:
-            shift = tl.load(SHIFT_LOGITS + cols, mask=cols < N, other=float("-inf")).to(tl.float32) / TEMPERATURE
-        new_m_i = tl.maximum(m_i, tl.max(shift))
+        new_m_i = tl.maximum(m_i, tl.max(logits))
         alpha = tl.exp(m_i - new_m_i)
         l_others = l_others * alpha + tl.sum(tl.where(cols != idx, tl.exp(logits - new_m_i), 0.0))
         m_i = new_m_i
@@ -61,7 +71,7 @@ def _selective_log_softmax_kernel(
     L: tl.constexpr,
     N: tl.constexpr,
     BLOCK_N: tl.constexpr = 4096,
-    SHIFT_LOGITS=None,
+    SAVED_LOGP=None,
 ):
     off_b = tl.program_id(0).cast(tl.int64)
     off_l = tl.program_id(1).cast(tl.int64)
@@ -77,9 +87,9 @@ def _selective_log_softmax_kernel(
             return
 
     idx = tl.load(INPUT_IDS)
-    if SHIFT_LOGITS is not None:
-        SHIFT_LOGITS += off_b * (L + 1) * N + off_l * N
-    logp = _selected_logp(LOGITS, idx, SHIFT_LOGITS, TEMPERATURE, N, BLOCK_N)
+    if SAVED_LOGP is not None:
+        SAVED_LOGP += off_b * L + off_l
+    logp = _selected_logp(LOGITS, idx, SAVED_LOGP, TEMPERATURE, N, BLOCK_N)
     tl.store(LOG_P, logp)
 
 
@@ -108,7 +118,7 @@ def fused_selective_log_softmax(logits: torch.Tensor, input_ids: torch.Tensor, t
         mask.stride(1) if mask is not None else 0,
         L,
         N,
-        SHIFT_LOGITS=None,
+        SAVED_LOGP=None,
         **kwargs,
     )
     return log_p
@@ -147,8 +157,7 @@ def _grpo_loss_fwd_kernel(
     L: tl.constexpr,
     N: tl.constexpr,
     BLOCK_N: tl.constexpr = 4096,
-    DETACHED_LOGP=None,
-    SHIFT_LOGITS=None,
+    SAVED_LOGP=None,
 ):
     off_b = tl.program_id(0).cast(tl.int64)
     off_l = tl.program_id(1).cast(tl.int64)
@@ -165,11 +174,11 @@ def _grpo_loss_fwd_kernel(
     LOSS += off_b * L + off_l
 
     idx = tl.load(INPUT_IDS)
-    if SHIFT_LOGITS is not None:
-        SHIFT_LOGITS += off_b * (L + 1) * N + off_l * N
-    logp = _selected_logp(LOGITS, idx, SHIFT_LOGITS, TEMPERATURE, N, BLOCK_N)
+    if SAVED_LOGP is not None:
+        SAVED_LOGP += off_b * L + off_l
+    logp = _selected_logp(LOGITS, idx, SAVED_LOGP, TEMPERATURE, N, BLOCK_N)
     if OLD_LOGP is None:
-        old_logp = logp
+        old_logp = vtc.stop_gradient(logp)
     else:
         OLD_LOGP += off_b * L + off_l
         old_logp = tl.load(OLD_LOGP).to(tl.float32)
@@ -192,14 +201,9 @@ def _grpo_loss_fwd_kernel(
     elif LOSS_TYPE == 1:  # CISPO: upper-bound only clipping, detached, multiply by logp
         # Reference: MiniMax-M1 technical report
         # https://github.com/huggingface/trl/blob/035c3ff151b953ca72cdfe0ee966bc1469a26fde/trl/trainer/grpo_trainer.py#L2030
-        if DETACHED_LOGP is None:
-            ratio = coef_1
-        else:
-            # CISPO treats the sampling weight as a constant, including
-            # when the differentiable KL term uses a live ratio.
-            saved = tl.load(DETACHED_LOGP + off_b * L + off_l)
-            ratio = tl.exp(saved - old_logp)
-        coef_2 = tl.minimum(ratio, EPS_HIGH)
+        # Only the sampling weight is passive. The KL term can still
+        # use the active ratio.
+        coef_2 = tl.minimum(vtc.stop_gradient(coef_1), EPS_HIGH)
         per_token_loss = -coef_2 * advantage * logp  # includes logp term
         is_clipped = (coef_1 > EPS_HIGH) & (advantage > 0)
 
@@ -277,7 +281,10 @@ def _grpo_loss_fwd_kernel_seq(
     if COMPLETION_MASK is not None:
         valid = valid & (tl.load(COMPLETION_MASK + offs, mask=valid, other=0) != 0)
     logp = tl.load(LOGP + offs, mask=valid, other=0.0).to(tl.float32)
-    old = tl.load(OLD_LOGP + offs, mask=valid, other=0.0).to(tl.float32)
+    if OLD_LOGP is None:
+        old = vtc.stop_gradient(logp)
+    else:
+        old = tl.load(OLD_LOGP + offs, mask=valid, other=0.0).to(tl.float32)
     length = tl.maximum(tl.sum(valid.to(tl.float32), axis=0), 1.0)
     ratio = tl.exp(tl.sum(logp - old, axis=0) / length)
     advantage = tl.load(ADVANTAGES + b).to(tl.float32)
@@ -467,7 +474,7 @@ class GrpoLossFunction(torch.autograd.Function):
             logp = fused_selective_log_softmax(logits, completion_ids, temperature, completion_mask)
             _grpo_loss_fwd_kernel_seq[(B,)](
                 logp,
-                logp if old_logp is None else old_logp,
+                old_logp,
                 ref_logp,
                 completion_mask,
                 advantages,
@@ -513,8 +520,7 @@ class GrpoLossFunction(torch.autograd.Function):
                 use_bias_correction_kl,
                 L,
                 N,
-                DETACHED_LOGP=None,
-                SHIFT_LOGITS=None,
+                SAVED_LOGP=None,
                 **kwargs,
             )
         ctx.save_for_backward(
@@ -636,14 +642,12 @@ class GrpoLossFunction(torch.autograd.Function):
         def passive(tensor):
             return vtc.Const(tensor) if tensor is not None else None
 
-        # A missing old policy means a detached copy of the current
-        # log probability. Keep it passive even though the ratio is one.
         dlogits = torch.zeros_like(logits)
         if importance_sampling_level == "sequence":
             dlogp = torch.zeros_like(logp)
             _sequence_vjp[(B,)](
                 vtc.Duplicated(logp, dlogp),
-                passive(logp if old_logp is None else old_logp),
+                passive(old_logp),
                 passive(ref_logp),
                 passive(completion_mask),
                 passive(advantages),
@@ -670,13 +674,13 @@ class GrpoLossFunction(torch.autograd.Function):
                 *(completion_mask.stride() if completion_mask is not None else (0, 0)),
                 L,
                 N,
-                SHIFT_LOGITS=passive(logits),
+                SAVED_LOGP=passive(logp),
                 **kwargs,
             )
         else:
             _grpo_vjp[(B, L)](
                 vtc.Duplicated(logits, dlogits),
-                passive(logp if old_logp is None else old_logp),
+                passive(old_logp),
                 passive(ref_logp),
                 passive(completion_ids),
                 passive(completion_mask),
@@ -699,8 +703,7 @@ class GrpoLossFunction(torch.autograd.Function):
                 use_bias_correction_kl,
                 L,
                 N,
-                DETACHED_LOGP=passive(logp) if loss_type == "cispo" else None,
-                SHIFT_LOGITS=passive(logits),
+                SAVED_LOGP=passive(logp),
                 **kwargs,
             )
         if inplace:

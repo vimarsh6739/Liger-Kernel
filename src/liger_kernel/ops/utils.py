@@ -20,6 +20,7 @@ from typing import Callable
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from packaging.version import Version
 
@@ -195,6 +196,22 @@ def target_nll(x_target, m, sum_exp_others):
     empty = sum_exp_others == 0.0
     r = tl.log(tl.where(empty, 1.0, sum_exp_others)) + m - x_target
     return tl.where(empty, 0.0, tl.maximum(r, 0.0) + log1p(tl.exp(-tl.abs(r))))
+
+
+@triton.jit
+def saved_target_nll(target, tail, nll):
+    """Evaluate the target loss around a known log-sum-exp shift.
+
+    For a fixed shift s, let tail = sum_{j != t} exp(x_j - s).
+    With t0 the saved target logit and nll = s - t0, the loss equals
+    nll + log(exp(-nll) + tail * exp(t0 - target)). The argument of
+    log is one on this row. Recover the non-target mass with expm1
+    even when the selected probability would round to one.
+    """
+    tail = vtc.saved_value(tail, -expm1(-nll))
+    delta = vtc.saved_value(vtc.stop_gradient(target) - target, tl.full((), 0.0, tl.float32))
+    normalizer = tl.exp(-nll) + tail * tl.exp(delta)
+    return nll + tl.log(vtc.saved_value(normalizer, tl.full((), 1.0, tl.float32)))
 
 
 @functools.cache
