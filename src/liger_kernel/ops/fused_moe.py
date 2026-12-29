@@ -153,38 +153,9 @@ def _token_aggregation(Y, topk_weights_flat, s_reverse_scatter_idx, T, K, H):
 # ---------------------------------------------------------------------------
 
 
-class _ExpertReverse:
-    """Let the tuner see raw tensors and reset both gradients between candidates.
-
-    Each forward kernel takes two active inputs, passive routing indices,
-    and one output, followed by the dimension and stride parameters.
-    """
-
-    def __init__(self, kernel):
-        self.fn = triton.jit(kernel.fn.fn)
-        self.arg_names = ["dx", "dw", *self.fn.arg_names]
-        self.vjp = vtc.autodiff(self.fn, fast_math=True, zeroed_grad_args=tuple(self.fn.arg_names[:2]))
-
-    def run(self, dx, dw, x, w, *routing_and_seed, grid, **options):
-        if callable(grid):
-            grid = grid(options)
-        *routing, seed = routing_and_seed
-        return self.vjp.run(
-            vtc.Duplicated(x, dx),
-            vtc.Duplicated(w, dw),
-            *(vtc.Const(index) for index in routing),
-            vtc.DuplicatedNoNeed.from_seed(seed),
-            grid=grid,
-            **options,
-        )
-
-    def warmup(self, *args, **kwargs):
-        return self.run(*args, warmup=True, **kwargs)
-
-
-def _tune_reverse(kernel, key):
+def _tune_reverse(kernel):
     configs = kernel.configs
-    if "I_dim" in key:
+    if "I_dim" in kernel.keys:
         # Reverse GEMMs also hold both dot pullbacks. The 128x64
         # forward tile can require over 200 KiB of shared memory.
         configs = [
@@ -195,12 +166,14 @@ def _tune_reverse(kernel, key):
         ]
         if len(kernel.configs) == 1:
             configs = configs[:1]
-    return triton.autotune(configs=configs, key=key, reset_to_zero=["dx", "dw"])(_ExpertReverse(kernel))
+        kernel = triton.autotune(configs=configs, key=kernel.keys)(kernel.fn)
+    # The first two arguments of every expert primal are active inputs.
+    return vtc.autodiff(kernel, fast_math=True, zeroed_grad_args=tuple(kernel.arg_names[:2]))
 
 
-_up_vjp = _tune_reverse(_fused_up_proj_swiglu_kernel, ["H_dim", "I_dim"])
-_down_vjp = _tune_reverse(_fused_down_proj_kernel, ["H_dim", "I_dim"])
-_aggregate_vjp = _tune_reverse(_token_gather_weighted_sum_kernel, ["H_dim", "K_dim"])
+_up_vjp = _tune_reverse(_fused_up_proj_swiglu_kernel)
+_down_vjp = _tune_reverse(_fused_down_proj_kernel)
+_aggregate_vjp = _tune_reverse(_token_gather_weighted_sum_kernel)
 
 
 class LigerFusedMoEFunction(torch.autograd.Function):
@@ -355,12 +328,10 @@ class LigerFusedMoEFunction(torch.autograd.Function):
             dY = torch.zeros_like(Y)
             dpost = torch.zeros_like(post_act, dtype=torch.float32)
             _aggregate_vjp[(T,)](
-                dY,
-                dweights,
-                Y,
-                topk_weights_flat,
-                s_reverse_scatter_idx,
-                dO,
+                vtc.Duplicated(Y, dY),
+                vtc.Duplicated(topk_weights_flat, dweights),
+                vtc.Const(s_reverse_scatter_idx),
+                vtc.DuplicatedNoNeed.from_seed(dO),
                 H_dim=H,
                 K_dim=K,
                 stride_Y_TK=Y.stride(0),
@@ -369,14 +340,12 @@ class LigerFusedMoEFunction(torch.autograd.Function):
                 stride_out_H=dO.stride(1),
             )
             _down_vjp[lambda meta: (num_m_tiles, triton.cdiv(H, meta["BLOCK_N"]))](
-                dpost,
-                ddown,
-                post_act.float(),
-                down_proj,
-                expert_start_idx,
-                tile_row_start,
-                tile_expert,
-                dY,
+                vtc.Duplicated(post_act, dpost),
+                vtc.Duplicated(down_proj, ddown),
+                vtc.Const(expert_start_idx),
+                vtc.Const(tile_row_start),
+                vtc.Const(tile_expert),
+                vtc.DuplicatedNoNeed.from_seed(dY),
                 H_dim=H,
                 I_dim=intermediate_dim,
                 stride_post_TK=post_act.stride(0),
@@ -389,15 +358,13 @@ class LigerFusedMoEFunction(torch.autograd.Function):
                 BLOCK_M=BLOCK_M_TOKEN,
             )
             _up_vjp[lambda meta: (num_m_tiles, triton.cdiv(intermediate_dim, meta["BLOCK_N"]))](
-                dx,
-                dgate,
-                x.float(),
-                gate_up_proj,
-                x_gather_idx,
-                expert_start_idx,
-                tile_row_start,
-                tile_expert,
-                dpost,
+                vtc.Duplicated(x, dx),
+                vtc.Duplicated(gate_up_proj, dgate),
+                vtc.Const(x_gather_idx),
+                vtc.Const(expert_start_idx),
+                vtc.Const(tile_row_start),
+                vtc.Const(tile_expert),
+                vtc.DuplicatedNoNeed.from_seed(dpost),
                 H_dim=H,
                 I_dim=intermediate_dim,
                 stride_x_T=x.stride(0),
