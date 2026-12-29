@@ -1,6 +1,7 @@
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 
 @triton.jit
@@ -20,7 +21,6 @@ def _triton_qwen2vl_mrope(
     mrope_section_t: tl.constexpr,
     mrope_section_h: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-    BACKWARD_PASS: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int64)
 
@@ -82,29 +82,19 @@ def _triton_qwen2vl_mrope(
     q_tile_2 = tl.load(q_ptr + second_half_q_offsets, mask=second_q_mask, other=0).to(sin_row.dtype)
     k_tile_2 = tl.load(k_ptr + second_half_k_offsets, mask=second_k_mask, other=0).to(sin_row.dtype)
 
-    if not BACKWARD_PASS:
-        # y = [x1, x2] * [cos, cos] + [-x2, x1] * [sin, sin]
-        new_q_tile_1 = q_tile_1 * cos_row - q_tile_2 * sin_row
-        tl.store(q_ptr + first_half_q_offsets, new_q_tile_1, mask=first_q_mask)
-        new_q_tile_2 = q_tile_2 * cos_row + q_tile_1 * sin_row
-        tl.store(q_ptr + second_half_q_offsets, new_q_tile_2, mask=second_q_mask)
+    # y = [x1, x2] * [cos, cos] + [-x2, x1] * [sin, sin]
+    new_q_tile_1 = q_tile_1 * cos_row - q_tile_2 * sin_row
+    tl.store(q_ptr + first_half_q_offsets, new_q_tile_1, mask=first_q_mask)
+    new_q_tile_2 = q_tile_2 * cos_row + q_tile_1 * sin_row
+    tl.store(q_ptr + second_half_q_offsets, new_q_tile_2, mask=second_q_mask)
 
-        new_k_tile_1 = k_tile_1 * cos_row - k_tile_2 * sin_row
-        tl.store(k_ptr + first_half_k_offsets, new_k_tile_1, mask=first_k_mask)
-        new_k_tile_2 = k_tile_2 * cos_row + k_tile_1 * sin_row
-        tl.store(k_ptr + second_half_k_offsets, new_k_tile_2, mask=second_k_mask)
-    else:
-        # with some math, we can get:
-        # dy = [dx1, dx2] * [cos, cos] + [-dx2, dx1] * [-sin, -sin]
-        new_q_tile_1 = q_tile_1 * cos_row + q_tile_2 * sin_row
-        tl.store(q_ptr + first_half_q_offsets, new_q_tile_1, mask=first_q_mask)
-        new_q_tile_2 = q_tile_2 * cos_row - q_tile_1 * sin_row
-        tl.store(q_ptr + second_half_q_offsets, new_q_tile_2, mask=second_q_mask)
+    new_k_tile_1 = k_tile_1 * cos_row - k_tile_2 * sin_row
+    tl.store(k_ptr + first_half_k_offsets, new_k_tile_1, mask=first_k_mask)
+    new_k_tile_2 = k_tile_2 * cos_row + k_tile_1 * sin_row
+    tl.store(k_ptr + second_half_k_offsets, new_k_tile_2, mask=second_k_mask)
 
-        new_k_tile_1 = k_tile_1 * cos_row + k_tile_2 * sin_row
-        tl.store(k_ptr + first_half_k_offsets, new_k_tile_1, mask=first_k_mask)
-        new_k_tile_2 = k_tile_2 * cos_row - k_tile_1 * sin_row
-        tl.store(k_ptr + second_half_k_offsets, new_k_tile_2, mask=second_k_mask)
+
+_qwen2vl_mrope_vjp = vtc.autodiff(_triton_qwen2vl_mrope, fast_math=True)
 
 
 def qwen2vl_mrope_forward(q, k, cos, sin, mrope_section):
@@ -144,7 +134,6 @@ def qwen2vl_mrope_forward(q, k, cos, sin, mrope_section):
         mrope_section[0],
         mrope_section[1],
         BLOCK_SIZE=BLOCK_SIZE,
-        BACKWARD_PASS=False,
     )
     return q.transpose(1, 2), k.transpose(1, 2), cos, sin
 
@@ -166,12 +155,14 @@ def qwen2vl_mrope_backward(dq, dk, cos, sin, mrope_section):
     dq = dq.contiguous()
     dk = dk.contiguous()
 
-    # backward is similar to forward except swapping few ops
-    _triton_qwen2vl_mrope[(n_row,)](
-        dq,
-        dk,
-        cos,
-        sin,
+    # With fixed frequencies this map is linear in Q and K. Evaluate
+    # its in-place VJP at zero, using private seeds as the input shadows.
+    dq, dk = dq.clone(), dk.clone()
+    _qwen2vl_mrope_vjp[(n_row,)](
+        vtc.Duplicated(torch.zeros_like(dq), dq),
+        vtc.Duplicated(torch.zeros_like(dk), dk),
+        vtc.Const(cos),
+        vtc.Const(sin),
         seq_len,
         batch_size,
         n_q_head,
@@ -183,7 +174,6 @@ def qwen2vl_mrope_backward(dq, dk, cos, sin, mrope_section):
         mrope_section[0],
         mrope_section[1],
         BLOCK_SIZE=BLOCK_SIZE,
-        BACKWARD_PASS=True,
     )
     return dq.transpose(1, 2), dk.transpose(1, 2)
 
