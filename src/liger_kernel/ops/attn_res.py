@@ -22,8 +22,10 @@ Triton optimizations:
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from liger_kernel.ops.utils import ensure_contiguous
+from liger_kernel.ops.utils import torch_to_triton_dtype
 
 # ============================================================================
 # Forward Kernel
@@ -38,12 +40,13 @@ def _attn_res_fwd_kernel(
     Out_ptr,  # [B*T, D] output
     Alpha_ptr,  # [B*T, N] attention weights (saved for bwd)
     RSTD_ptr,  # [B*T, N] rstd per (token, block)
-    n_blocks,  # N
+    n_blocks: tl.constexpr,  # N
     n_tokens,  # B*T
     D,  # hidden dim
     eps: tl.constexpr,
     BLOCK_D: tl.constexpr,
     MAX_BLOCKS: tl.constexpr,
+    NORM_DTYPE: tl.constexpr = None,
 ):
     """Forward: one program per token position."""
     tok = tl.program_id(0).to(tl.int64)
@@ -53,6 +56,9 @@ def _attn_res_fwd_kernel(
     # Load shared vectors
     w_query = tl.load(W_query_ptr + cols, mask=d_mask, other=0.0).to(tl.float32)
     w_norm = tl.load(W_norm_ptr + cols, mask=d_mask, other=0.0)
+    if NORM_DTYPE is not None:
+        # The shared FP32 gradient storage must not promote key formation.
+        w_norm = w_norm.to(NORM_DTYPE)
 
     # Pass 1: compute scores = dot(w_query, RMSNorm(v_i)) for each block
     # scores[i] is stored at register position i via tl.where (workaround for
@@ -108,97 +114,9 @@ def _attn_res_fwd_kernel(
     tl.store(Out_ptr + tok * D + cols, h, mask=d_mask)
 
 
-# ============================================================================
-# Backward Kernel
-# ============================================================================
-
-
-@triton.jit
-def _attn_res_bwd_kernel(
-    dOut_ptr,  # [B*T, D] upstream gradient
-    V_ptr,  # [N, B*T, D]
-    W_query_ptr,  # [D]
-    W_norm_ptr,  # [D]
-    Alpha_ptr,  # [B*T, N] saved from forward
-    RSTD_ptr,  # [B*T, N] saved from forward
-    dV_ptr,  # [N, B*T, D] output gradients
-    dW_query_ptr,  # [D] atomic accumulate
-    dW_norm_ptr,  # [D] atomic accumulate
-    n_blocks,
-    n_tokens,
-    D,
-    eps,
-    BLOCK_D: tl.constexpr,
-    MAX_BLOCKS: tl.constexpr,
-):
-    """Backward: one program per token."""
-    tok = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, BLOCK_D)
-    d_mask = cols < D
-
-    dh = tl.load(dOut_ptr + tok * D + cols, mask=d_mask, other=0.0).to(tl.float32)
-    w_query = tl.load(W_query_ptr + cols, mask=d_mask, other=0.0).to(tl.float32)
-    w_norm = tl.load(W_norm_ptr + cols, mask=d_mask, other=0.0).to(tl.float32)
-
-    # Load alpha for all blocks — layout [B*T, N], contiguous load
-    d_alpha = tl.zeros((MAX_BLOCKS,), dtype=tl.float32)
-    alpha = tl.zeros((MAX_BLOCKS,), dtype=tl.float32)
-
-    for i in tl.static_range(0, MAX_BLOCKS):
-        if i < n_blocks:
-            v_off = (i * n_tokens + tok) * D
-            v = tl.load(V_ptr + v_off + cols, mask=d_mask, other=0.0).to(tl.float32)
-            a_i = tl.load(Alpha_ptr + tok * n_blocks + i)
-
-            da_i = tl.sum(dh * v, axis=0)
-            d_alpha = tl.where(tl.arange(0, MAX_BLOCKS) == i, da_i, d_alpha)
-            alpha = tl.where(tl.arange(0, MAX_BLOCKS) == i, a_i, alpha)
-
-    # Softmax backward: d_score_i = alpha_i * (d_alpha_i - sum_j(alpha_j * d_alpha_j))
-    sum_a_da = tl.sum(alpha * d_alpha, axis=0)
-    d_scores = alpha * (d_alpha - sum_a_da)
-
-    # For each block: compute dV_i and accumulate dW_query, dW_norm
-    dw_query_acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
-    dw_norm_acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
-
-    for i in tl.static_range(0, MAX_BLOCKS):
-        if i < n_blocks:
-            v_off = (i * n_tokens + tok) * D
-            v = tl.load(V_ptr + v_off + cols, mask=d_mask, other=0.0).to(tl.float32)
-            a_i = tl.sum(tl.where(tl.arange(0, MAX_BLOCKS) == i, alpha, 0.0))
-            ds_i = tl.sum(tl.where(tl.arange(0, MAX_BLOCKS) == i, d_scores, 0.0))
-            rstd = tl.load(RSTD_ptr + tok * n_blocks + i)
-
-            # dV_i from weighted sum: alpha_i * dh
-            dv_from_sum = a_i * dh
-
-            # dV_i from score path: d_score_i * d(score_i)/d(v_i)
-            # score_i = dot(w_query, RMSNorm(v_i) * w_norm)
-            # d(score_i)/d(v_i) = d(score_i)/d(k_i) * d(k_i)/d(v_i)
-            # where k_i = RMSNorm(v_i) * w_norm
-            # d(score_i)/d(k_i) = w_query
-            # d(k_i)/d(v_i) = w_norm * d(RMSNorm)/d(v_i)
-
-            # RMSNorm backward: d(v*rstd)/dv = rstd * (I - (1/D) * rstd^2 * v * v^T)
-            v_norm = v * rstd
-            dk = ds_i * w_query * w_norm  # [D]
-            sum_dk_v = tl.sum(dk * v, axis=0)
-            dv_from_score = rstd * dk - rstd * rstd * rstd * (sum_dk_v / D) * v
-
-            dv_total = dv_from_sum + dv_from_score
-            # tl.store handles implicit dtype conversion
-            tl.store(dV_ptr + v_off + cols, dv_total, mask=d_mask)
-
-            # dW_query += d_score_i * k_i
-            k_i = v_norm * w_norm
-            dw_query_acc += ds_i * k_i
-
-            # dW_norm += d_score_i * w_query * v_norm (element-wise)
-            dw_norm_acc += ds_i * w_query * v_norm
-
-    tl.atomic_add(dW_query_ptr + cols, dw_query_acc, mask=d_mask)
-    tl.atomic_add(dW_norm_ptr + cols, dw_norm_acc, mask=d_mask)
+_attn_res_vjp = vtc.autodiff(
+    _attn_res_fwd_kernel, fast_math=True, zeroed_grad_args=("V_ptr",), saved_output_args=("Alpha_ptr", "RSTD_ptr")
+)
 
 
 # ============================================================================
@@ -274,6 +192,7 @@ def attn_res_forward(blocks, w_query, w_norm, eps=1e-6):
         eps,
         BLOCK_D=BLOCK_D,
         MAX_BLOCKS=MAX_BLOCKS,
+        NORM_DTYPE=None,
         num_warps=nw,
     )
 
@@ -290,7 +209,7 @@ def attn_res_backward(dh, V_3d, w_query, w_norm, Alpha, RSTD, eps=1e-6):
     N, n_tokens, D = V_3d.shape
     dh_2d = dh.reshape(n_tokens, D)
 
-    dV = torch.empty_like(V_3d)
+    dV = torch.zeros_like(V_3d)
     dW_query = torch.zeros(D, dtype=torch.float32, device=dh.device)
     dW_norm = torch.zeros(D, dtype=torch.float32, device=dh.device)
 
@@ -302,21 +221,19 @@ def attn_res_backward(dh, V_3d, w_query, w_norm, Alpha, RSTD, eps=1e-6):
     if BLOCK_D >= 8192:
         nw = 16
 
-    _attn_res_bwd_kernel[(n_tokens,)](
-        dh_2d,
-        V_3d,
-        w_query,
-        w_norm,
-        Alpha,
-        RSTD,
-        dV,
-        dW_query,
-        dW_norm,
+    _attn_res_vjp[(n_tokens,)](
+        vtc.Duplicated(V_3d, dV),
+        vtc.Duplicated(w_query.float(), dW_query),
+        vtc.Duplicated(w_norm.float(), dW_norm),
+        vtc.DuplicatedNoNeed.from_seed(dh_2d),
+        vtc.Const(Alpha),
+        vtc.Const(RSTD),
         N,
         n_tokens,
         D,
         eps,
         BLOCK_D=BLOCK_D,
+        NORM_DTYPE=torch_to_triton_dtype[w_norm.dtype],
         MAX_BLOCKS=MAX_BLOCKS,
         num_warps=nw,
     )
