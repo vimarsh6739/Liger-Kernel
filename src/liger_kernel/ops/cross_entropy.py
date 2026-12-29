@@ -5,6 +5,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from liger_kernel.ops.utils import compare_version
 from liger_kernel.ops.utils import element_mul_kernel
@@ -42,7 +43,7 @@ def liger_cross_entropy_kernel(
     token_accuracy_stride,
     predicted_tokens_ptr,
     predicted_tokens_stride,
-    n_cols,
+    n_cols: tl.constexpr,
     n_non_ignore,
     sum_non_ignore_weight,
     weight_sum,
@@ -58,6 +59,7 @@ def liger_cross_entropy_kernel(
     HAS_WEIGHT: tl.constexpr,
     HAS_SOFTCAPPING: tl.constexpr,
     HAS_GRADIENTS: tl.constexpr,
+    shift_ptr=None,
 ):
     """
     This kernel computes both cross entropy loss and the gradient of the input.
@@ -163,7 +165,18 @@ def liger_cross_entropy_kernel(
         if HAS_SOFTCAPPING:
             X_block = softcap * tanh(X_block / softcap)
             X_block = tl.where(X_offsets < n_cols, X_block, float("-inf"))
-        block_max = tl.max(X_block)
+        if shift_ptr is None:
+            block_max = tl.max(X_block)
+        else:
+            # The normalizing shift cancels from the loss. Read it through
+            # the passive alias so that cancellation does not round into a
+            # spurious gradient at the maximum, especially on wide rows.
+            shift = tl.load(
+                shift_ptr + program_id * X_stride + X_offsets, mask=X_offsets < n_cols, other=float("-inf")
+            ).to(tl.float32)
+            block_max = tl.max(shift)
+            if HAS_SOFTCAPPING:
+                block_max = softcap * tanh(block_max / softcap)
 
         # Track argmax for accuracy / predicted tokens computation
         if RETURN_TOKEN_ACCURACY or RETURN_PREDICTED_TOKENS:
@@ -345,6 +358,32 @@ def liger_cross_entropy_kernel(
         tl.store(predicted_tokens_ptr, argmax_idx)
 
 
+_cross_entropy_reverse = vtc.autodiff(liger_cross_entropy_kernel, fast_math=True, zeroed_grad_args=("X_ptr",))
+
+
+def launch_cross_entropy(grid, *, X_ptr, Y_ptr, loss_ptr, HAS_GRADIENTS, **kwargs):
+    """Compute per-row losses and, when requested, their unit-seeded VJP."""
+    if not HAS_GRADIENTS:
+        liger_cross_entropy_kernel[grid](X_ptr=X_ptr, Y_ptr=Y_ptr, loss_ptr=loss_ptr, HAS_GRADIENTS=False, **kwargs)
+        return X_ptr
+
+    # The loss already includes the reduction, class weights, smoothing
+    # and z-loss. Only that result receives a seed. The metrics are passive.
+    dx = torch.zeros_like(X_ptr)
+    for name in ("weight_ptr", "z_loss_ptr", "token_accuracy_ptr", "predicted_tokens_ptr"):
+        if kwargs[name] is not None:
+            kwargs[name] = vtc.Const(kwargs[name])
+    _cross_entropy_reverse[grid](
+        X_ptr=vtc.Duplicated(X_ptr, dx),
+        shift_ptr=vtc.Const(X_ptr),
+        Y_ptr=vtc.Const(Y_ptr),
+        loss_ptr=vtc.Duplicated(loss_ptr, torch.ones_like(loss_ptr)),
+        HAS_GRADIENTS=False,
+        **kwargs,
+    )
+    return dx
+
+
 # The hard limit of TRITON_MAX_TENSOR_NUMEL is 1048576 https://github.com/triton-lang/triton/blob/ba42a5c68fd0505f8c42f4202d53be0f8d9a5fe0/python/triton/language/core.py#L19
 # However, setting limit as 65536 as in LayerNorm tutorial is faster because of less register spilling
 # The optimal maximum block size depends on your hardware, your kernel, and your dtype
@@ -438,8 +477,8 @@ def cross_entropy_forward(
         is_blackwell = infer_device_arch().startswith("blackwell")
         ce_num_warps = 8 if (_input.element_size() == 2 and is_blackwell) else 32
 
-    # Here we use a trick to store X_ptr gradient in X_ptr so we can save memory
-    liger_cross_entropy_kernel[(n_rows,)](
+    grad_logits = launch_cross_entropy(
+        (n_rows,),
         X_ptr=_input,
         X_stride=_input.stride(-2),
         Y_ptr=target,
@@ -491,7 +530,7 @@ def cross_entropy_forward(
 
     predicted_tokens = predicted_tokens_1d if return_predicted_tokens else None
 
-    return loss, z_loss, token_accuracy, predicted_tokens, _input
+    return loss, z_loss, token_accuracy, predicted_tokens, grad_logits
 
 
 @triton.jit
@@ -618,7 +657,7 @@ class LigerCrossEntropyFunction(torch.autograd.Function):
         input_requires_grad = _input.requires_grad
         assert isinstance(in_place, bool), f"in_place must be a bool. Got: {in_place}"
 
-        loss, z_loss, token_accuracy, predicted_tokens, _input = cross_entropy_forward(
+        loss, z_loss, token_accuracy, predicted_tokens, grad_logits = cross_entropy_forward(
             _input,
             target,
             weight,
@@ -632,11 +671,8 @@ class LigerCrossEntropyFunction(torch.autograd.Function):
             return_predicted_tokens,
             loss_dtype,
         )
-        # TODO: investigation
-        # If we don't detach the _input tensor, the memory will double
-        # Not sure why but seems that there will be a time both grad and value exist but in different location
         if input_requires_grad:
-            ctx.save_for_backward(_input.detach())
+            ctx.save_for_backward(grad_logits.detach())
         ctx.return_z_loss = return_z_loss
         ctx.return_token_accuracy = return_token_accuracy
         ctx.return_predicted_tokens = return_predicted_tokens

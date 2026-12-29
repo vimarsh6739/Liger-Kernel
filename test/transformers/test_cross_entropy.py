@@ -13,7 +13,7 @@ from torch.nn import CrossEntropyLoss
 
 from liger_kernel.ops import LigerCrossEntropyFunction
 from liger_kernel.ops.cross_entropy import cross_entropy_forward
-from liger_kernel.ops.cross_entropy import liger_cross_entropy_kernel
+from liger_kernel.ops.cross_entropy import launch_cross_entropy
 from liger_kernel.ops.utils import is_hip
 from liger_kernel.transformers.cross_entropy import LigerCrossEntropyLoss
 from liger_kernel.transformers.functional import CrossEntropyOutput
@@ -1031,7 +1031,8 @@ def test_float32_internal():
     loss_bf16 = torch.zeros(batch_size, dtype=torch.float32, device=device)
     token_accuracy_bf16 = torch.zeros(batch_size, dtype=torch.float32, device=device)
     predicted_tokens_bf16 = torch.full((batch_size,), -1, dtype=torch.int64, device=device)
-    liger_cross_entropy_kernel[(batch_size,)](
+    dx_bf16 = launch_cross_entropy(
+        (batch_size,),
         X_ptr=X_bf16,
         X_stride=X_bf16.stride(-2),
         Y_ptr=Y,
@@ -1068,7 +1069,8 @@ def test_float32_internal():
     loss_fp32 = torch.zeros(batch_size, dtype=torch.float32, device=device)
     token_accuracy_fp32 = torch.zeros(batch_size, dtype=torch.float32, device=device)
     predicted_tokens_fp32 = torch.full((batch_size,), -1, dtype=torch.int64, device=device)
-    liger_cross_entropy_kernel[(batch_size,)](
+    dx_fp32 = launch_cross_entropy(
+        (batch_size,),
         X_ptr=X_fp32,
         X_stride=X_fp32.stride(-2),
         Y_ptr=Y,
@@ -1100,8 +1102,8 @@ def test_float32_internal():
         num_warps=32 if not is_hip() else 16,
     )
 
-    torch.allclose(X_bf16, X_fp32.bfloat16())
-    torch.allclose(loss_bf16, loss_fp32)
+    torch.testing.assert_close(dx_bf16, dx_fp32.bfloat16())
+    torch.testing.assert_close(loss_bf16, loss_fp32)
 
 
 @pytest.mark.parametrize(
