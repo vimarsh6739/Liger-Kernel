@@ -4,6 +4,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from liger_kernel.ops.utils import ensure_contiguous
 
@@ -44,11 +45,9 @@ def _tv_distance_kernel(
     q_stride,
     loss_ptr,
     loss_stride,
-    grads_ptr,
-    grads_stride,
     label_ptr,
     ignore_index: tl.constexpr,
-    n_cols,
+    n_cols: tl.constexpr,
     scale,  # pre-computed reduction scale for gradients (fused into kernel)
     BLOCK_SIZE: tl.constexpr,
     HAS_LABEL: tl.constexpr,
@@ -60,8 +59,6 @@ def _tv_distance_kernel(
     p_ptr += pid * p_stride
     q_ptr += pid * q_stride
     loss_ptr += pid * loss_stride
-    grads_ptr += pid * grads_stride
-    label_ptr += pid
 
     base_offsets = tl.arange(0, BLOCK_SIZE)
 
@@ -72,14 +69,8 @@ def _tv_distance_kernel(
     scale = tl.cast(scale, tl.float32)
 
     if HAS_LABEL:
-        label = tl.load(label_ptr)
-        if label == ignore_index:
-            for i in range(0, n_cols, BLOCK_SIZE):
-                offsets = i + base_offsets
-                mask = offsets < n_cols
-                tl.store(grads_ptr + offsets, 0.0, mask=mask)
-                if reduction == _REDUCTION_MODE_NONE:
-                    tl.store(loss_ptr + offsets, 0.0, mask=mask)
+        if tl.load(label_ptr + pid) == ignore_index:
+            # Both the loss and its input gradient start at zero.
             return
 
     loss_sum = 0.0
@@ -91,13 +82,9 @@ def _tv_distance_kernel(
         q = tl.load(q_ptr + offsets, mask=mask, other=0.0)
 
         # TVD(P || Q) = 0.5 * |P - Q|
-        tv_loss = 0.5 * tl.abs(p - q)
-
-        # d/dp 0.5 * |p - q| = 0.5 * sgn(p - q), which is 0 where p == q
-        # Fuse reduction scaling into gradient computation (eliminates separate Python division)
-        grad_res = tl.where(p == q, 0.0, tl.where(p > q, 0.5 * scale, -0.5 * scale))
-
-        tl.store(grads_ptr + offsets, grad_res, mask=mask)
+        # Stop at ties to select the zero subgradient of absolute value.
+        diff = p.to(tl.float32) - q.to(tl.float32)
+        tv_loss = tl.where(diff == 0, 0.0, 0.5 * tl.abs(diff))
 
         if reduction == _REDUCTION_MODE_NONE:
             tl.store(loss_ptr + offsets, tv_loss, mask=mask)
@@ -107,6 +94,9 @@ def _tv_distance_kernel(
     if reduction != _REDUCTION_MODE_NONE:
         # Fuse reduction scaling into loss (same scale as gradients; avoids Python division)
         tl.store(loss_ptr, loss_sum * scale)
+
+
+_tvd_reverse = vtc.autodiff(_tv_distance_kernel, fast_math=True, zeroed_grad_args=("p_ptr",))
 
 
 def tv_distance_forward_triton(p, q, shift_labels, reduction, ignore_index, has_label):
@@ -121,7 +111,7 @@ def tv_distance_forward_triton(p, q, shift_labels, reduction, ignore_index, has_
 
     out_size = (BT, V) if reduction == _REDUCTION_MODE_NONE.value else (BT,)
     output_tensor = torch.zeros(out_size, device=p.device, dtype=torch.float32)
-    grads = torch.empty_like(p)
+    grads = torch.zeros_like(p)
 
     n_non_ignore = (shift_labels != ignore_index).sum().item() if has_label else BT
 
@@ -137,16 +127,16 @@ def tv_distance_forward_triton(p, q, shift_labels, reduction, ignore_index, has_
     else:
         scale = 1.0
 
-    _tv_distance_kernel[grid](
-        p,
+    # Like Liger, produce the unseeded derivative alongside the loss. The
+    # caller's upstream gradient is applied by tvd_backward_triton.
+    _tvd_reverse[grid](
+        vtc.Duplicated(p, grads),
         p.stride(0),
-        q,
+        vtc.Const(q),
         q.stride(0),
-        output_tensor,
+        vtc.Duplicated(output_tensor, torch.ones_like(output_tensor)),
         output_tensor.stride(0),
-        grads,
-        grads.stride(0),
-        shift_labels if has_label else torch.empty(1, device=p.device),
+        vtc.Const(shift_labels) if has_label else None,
         ignore_index,
         V,
         scale,
