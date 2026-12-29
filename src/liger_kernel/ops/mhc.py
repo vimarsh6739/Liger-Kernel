@@ -373,179 +373,11 @@ def _mhc_split_sinkhorn_fwd_kernel(
     tl.store(hres_ptr + pid * stride_hr_n + rows * stride_hr_i + cols * stride_hr_j, mat)
 
 
-@triton.jit
-def _mhc_sinkhorn_bwd_kernel(
-    mix_ptr,
-    b_ptr,
-    grad_out_ptr,
-    grad_logits_ptr,
-    N: tl.constexpr,
-    HC: tl.constexpr,
-    stride_mn: tl.constexpr,
-    stride_mm: tl.constexpr,
-    stride_go_n: tl.constexpr,
-    stride_go_i: tl.constexpr,
-    stride_go_j: tl.constexpr,
-    stride_gl_n: tl.constexpr,
-    stride_gl_i: tl.constexpr,
-    stride_gl_j: tl.constexpr,
-    alpha_res_ptr,
-    sinkhorn_eps: tl.constexpr,
-    TMAX: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    if pid >= N:
-        return
-
-    alpha_res = tl.load(alpha_res_ptr).to(tl.float32)
-
-    rows = tl.arange(0, HC)[:, None]
-    cols = tl.arange(0, HC)[None, :]
-    flat = rows * HC + cols
-
-    # Rebuild logits
-    mix_res = tl.load(mix_ptr + pid * stride_mn + (2 * HC + flat) * stride_mm).to(tl.float32)
-    b_res = tl.load(b_ptr + (2 * HC + flat)).to(tl.float32)
-    logits = mix_res * alpha_res + b_res
-
-    # Forward recompute (no lists) and backward with recompute per step.
-    row_max = tl.max(logits, axis=1)
-    e = tl.exp(logits - row_max[:, None])
-    row_sum0 = tl.sum(e, axis=1)
-    p = e / row_sum0[:, None]  # softmax, row-wise
-    p_eps = p + sinkhorn_eps
-
-    col_sum0 = tl.sum(p_eps, axis=0)
-    mat0 = p_eps / (col_sum0[None, :] + sinkhorn_eps)
-
-    # Start backward from grad_out
-    g = tl.load(
-        grad_out_ptr + pid * stride_go_n + rows * stride_go_i + cols * stride_go_j,
-    ).to(tl.float32)
-
-    # Reverse iterations (TMAX-1 .. 1), recomputing mat_t, rs_t, cs_t
-    for t in tl.static_range(TMAX - 1, 0, -1):
-        mat = mat0
-        rs_t = row_sum0
-        cs_t = col_sum0
-        mat_t = mat0
-
-        for s in tl.static_range(1, TMAX):
-            rs = tl.sum(mat, axis=1)
-            mat = mat / (rs[:, None] + sinkhorn_eps)
-            cs = tl.sum(mat, axis=0)
-            mat = mat / (cs[None, :] + sinkhorn_eps)
-            if s == t:
-                mat_t = mat
-                rs_t = rs
-                cs_t = cs
-
-        denom_col = cs_t + sinkhorn_eps  # [HC]
-        dot_col = tl.sum(g * mat_t, axis=0)  # [HC]
-        g_row = (g - dot_col[None, :]) / denom_col[None, :]
-
-        m_row = mat_t * denom_col[None, :]  # invert col norm: m_row = m_out * denom
-        denom_row = rs_t + sinkhorn_eps
-        dot_row = tl.sum(g_row * m_row, axis=1)
-        g = (g_row - dot_row[:, None]) / denom_row[:, None]
-
-    # Undo initial col norm (t=0)
-    denom_col0 = col_sum0 + sinkhorn_eps
-    dot_col0 = tl.sum(g * mat0, axis=0)
-    g_p = (g - dot_col0[None, :]) / denom_col0[None, :]
-
-    # Softmax backward on rows: p * (g_p - sum(g_p * p))
-    dot_soft = tl.sum(g_p * p, axis=1)
-    grad_logits = p * (g_p - dot_soft[:, None])
-
-    tl.store(grad_logits_ptr + pid * stride_gl_n + rows * stride_gl_i + cols * stride_gl_j, grad_logits)
-
-
-@triton.jit
-def _mhc_sinkhorn_bwd_hist_kernel(
-    mix_ptr,
-    b_ptr,
-    hist_ptr,
-    grad_out_ptr,
-    grad_logits_ptr,
-    N: tl.constexpr,
-    HC: tl.constexpr,
-    stride_mn: tl.constexpr,
-    stride_mm: tl.constexpr,
-    stride_hn: tl.constexpr,
-    stride_ht: tl.constexpr,
-    stride_hi: tl.constexpr,
-    stride_hj: tl.constexpr,
-    stride_go_n: tl.constexpr,
-    stride_go_i: tl.constexpr,
-    stride_go_j: tl.constexpr,
-    stride_gl_n: tl.constexpr,
-    stride_gl_i: tl.constexpr,
-    stride_gl_j: tl.constexpr,
-    alpha_res_ptr,
-    sinkhorn_eps: tl.constexpr,
-    TMAX: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    if pid >= N:
-        return
-
-    alpha_res = tl.load(alpha_res_ptr).to(tl.float32)
-
-    rows = tl.arange(0, HC)[:, None]
-    cols = tl.arange(0, HC)[None, :]
-    flat = rows * HC + cols
-
-    # Rebuild logits
-    mix_res = tl.load(mix_ptr + pid * stride_mn + (2 * HC + flat) * stride_mm).to(tl.float32)
-    b_res = tl.load(b_ptr + (2 * HC + flat)).to(tl.float32)
-    logits = mix_res * alpha_res + b_res
-
-    # Initial row-softmax
-    row_max = tl.max(logits, axis=1)
-    e = tl.exp(logits - row_max[:, None])
-    row_sum0 = tl.sum(e, axis=1)
-    p = e / row_sum0[:, None]
-    p_eps = p + sinkhorn_eps
-
-    col_sum0 = tl.sum(p_eps, axis=0)
-    mat0 = p_eps / (col_sum0[None, :] + sinkhorn_eps)
-
-    # Start backward from grad_out
-    g = tl.load(
-        grad_out_ptr + pid * stride_go_n + rows * stride_go_i + cols * stride_go_j,
-    ).to(tl.float32)
-
-    # Reverse iterations (TMAX-1 .. 1) using stored mats
-    for t in tl.static_range(TMAX - 1, 0, -1):
-        mat_t = tl.load(hist_ptr + pid * stride_hn + t * stride_ht + rows * stride_hi + cols * stride_hj).to(tl.float32)
-        mat_prev = tl.load(hist_ptr + pid * stride_hn + (t - 1) * stride_ht + rows * stride_hi + cols * stride_hj).to(
-            tl.float32
-        )
-
-        row_sum = tl.sum(mat_prev, axis=1)
-        mat_row = mat_prev / (row_sum[:, None] + sinkhorn_eps)
-        col_sum = tl.sum(mat_row, axis=0)
-        denom_col = col_sum + sinkhorn_eps
-
-        dot_col = tl.sum(g * mat_t, axis=0)
-        g_row = (g - dot_col[None, :]) / denom_col[None, :]
-
-        m_row = mat_t * denom_col[None, :]
-        denom_row = row_sum + sinkhorn_eps
-        dot_row = tl.sum(g_row * m_row, axis=1)
-        g = (g_row - dot_row[:, None]) / denom_row[:, None]
-
-    # Undo initial col norm (t=0)
-    denom_col0 = col_sum0 + sinkhorn_eps
-    dot_col0 = tl.sum(g * mat0, axis=0)
-    g_p = (g - dot_col0[None, :]) / denom_col0[None, :]
-
-    # Softmax backward on rows: p * (g_p - sum(g_p * p))
-    dot_soft = tl.sum(g_p * p, axis=1)
-    grad_logits = p * (g_p - dot_soft[:, None])
-
-    tl.store(grad_logits_ptr + pid * stride_gl_n + rows * stride_gl_i + cols * stride_gl_j, grad_logits)
+_mhc_split_sinkhorn_vjp = vtc.autodiff(
+    _mhc_split_sinkhorn_fwd_kernel,
+    fast_math=True,
+    zeroed_grad_args=("mix_ptr", "b_ptr", "alpha_pre_ptr", "alpha_post_ptr", "alpha_res_ptr"),
+)
 
 
 def mhc_split_sinkhorn_fwd(
@@ -636,89 +468,48 @@ def mhc_split_sinkhorn_fwd(
     return out_hpre, out_hpost, out_hres
 
 
-def mhc_sinkhorn_bwd(
-    mix: torch.Tensor,
-    b: torch.Tensor,
-    alpha_res: torch.Tensor,
-    grad_hres: torch.Tensor,
-    *,
-    tmax: int,
-    sinkhorn_eps: float,
-    hist: Optional[torch.Tensor] = None,
-    out_grad_logits: Optional[torch.Tensor] = None,
-    num_warps: int = 1,
-) -> torch.Tensor:
-    """
-    Backward for Sinkhorn: returns grad_logits (same shape as h_res).
-
-    mix: [N, M] float32
-    b: [M] float32
-    grad_hres: [N, HC, HC] float32
-    """
-    assert mix.is_contiguous() and b.is_contiguous() and grad_hres.is_contiguous()
-
-    N, M = mix.shape
-    HC = grad_hres.shape[1]
-    assert grad_hres.shape == (N, HC, HC)
-    assert M == HC * HC + 2 * HC
-
-    if out_grad_logits is None:
-        out_grad_logits = torch.empty((N, HC, HC), device=mix.device, dtype=torch.float32)
-
-    grid = (N,)
-
-    alpha_res_c = alpha_res.contiguous()
-
-    if hist is not None:
-        assert hist.is_contiguous()
-        assert hist.shape == (N, tmax, HC, HC)
-        _mhc_sinkhorn_bwd_hist_kernel[grid](
-            mix,
-            b,
-            hist,
-            grad_hres,
-            out_grad_logits,
-            N=N,
-            HC=HC,
-            stride_mn=mix.stride(0),
-            stride_mm=mix.stride(1),
-            stride_hn=hist.stride(0),
-            stride_ht=hist.stride(1),
-            stride_hi=hist.stride(2),
-            stride_hj=hist.stride(3),
-            stride_go_n=grad_hres.stride(0),
-            stride_go_i=grad_hres.stride(1),
-            stride_go_j=grad_hres.stride(2),
-            stride_gl_n=out_grad_logits.stride(0),
-            stride_gl_i=out_grad_logits.stride(1),
-            stride_gl_j=out_grad_logits.stride(2),
-            alpha_res_ptr=alpha_res_c,
-            sinkhorn_eps=sinkhorn_eps,
-            TMAX=tmax,
-            num_warps=num_warps,
-        )
-    else:
-        _mhc_sinkhorn_bwd_kernel[grid](
-            mix,
-            b,
-            grad_hres,
-            out_grad_logits,
-            N=N,
-            HC=HC,
-            stride_mn=mix.stride(0),
-            stride_mm=mix.stride(1),
-            stride_go_n=grad_hres.stride(0),
-            stride_go_i=grad_hres.stride(1),
-            stride_go_j=grad_hres.stride(2),
-            stride_gl_n=out_grad_logits.stride(0),
-            stride_gl_i=out_grad_logits.stride(1),
-            stride_gl_j=out_grad_logits.stride(2),
-            alpha_res_ptr=alpha_res_c,
-            sinkhorn_eps=sinkhorn_eps,
-            TMAX=tmax,
-            num_warps=num_warps,
-        )
-    return out_grad_logits
+def mhc_split_sinkhorn_bwd(
+    mix, b, alpha_pre, alpha_post, alpha_res, gh_pre, gh_post, gh_res, *, pre_eps, sinkhorn_eps, post_mult, tmax
+):
+    n, m = mix.shape
+    # Bias and scale gradients are shared across tokens. Accumulate them
+    # in FP32, including when the surrounding projection is low precision.
+    inputs = (mix, b, alpha_pre, alpha_post, alpha_res)
+    gradients = [torch.zeros_like(x, dtype=torch.float32) for x in inputs]
+    active = [vtc.Duplicated(x.float(), g) for x, g in zip(inputs, gradients)]
+    seeds = [vtc.DuplicatedNoNeed.from_seed(x) for x in (gh_pre, gh_post, gh_res)]
+    _mhc_split_sinkhorn_vjp[(n,)](
+        active[0],
+        active[1],
+        *seeds,
+        None,
+        N=n,
+        HC=gh_pre.shape[1],
+        M=m,
+        stride_mn=mix.stride(0),
+        stride_mm=mix.stride(1),
+        stride_hp_n=gh_pre.stride(0),
+        stride_hp_h=gh_pre.stride(1),
+        stride_hq_n=gh_post.stride(0),
+        stride_hq_h=gh_post.stride(1),
+        stride_hr_n=gh_res.stride(0),
+        stride_hr_i=gh_res.stride(1),
+        stride_hr_j=gh_res.stride(2),
+        stride_hn=0,
+        stride_ht=0,
+        stride_hi=0,
+        stride_hj=0,
+        alpha_pre_ptr=active[2],
+        alpha_post_ptr=active[3],
+        alpha_res_ptr=active[4],
+        pre_eps=pre_eps,
+        sinkhorn_eps=sinkhorn_eps,
+        post_mult=post_mult,
+        TMAX=tmax,
+        STORE_HIST=False,
+        num_warps=1,
+    )
+    return tuple(g.to(x.dtype) for g, x in zip(gradients, inputs))
 
 
 # -------------------------------------------------------------------------------------------------
@@ -1075,10 +866,8 @@ class LigerMHCCoeffsFunction(torch.autograd.Function):
     """
     Autograd function for mHC coefficient computation.
 
-    Memory/Compute Trade-off:
-        When gradients are needed, Sinkhorn iteration history (hist) is saved
-        during forward to avoid recomputation in backward. This increases
-        memory usage by O(N * tmax * HC^2) but reduces backward compute.
+    VTC recomputes the Sinkhorn iterations from the projected logits.
+    No per-iteration history is saved in the autograd context.
     """
 
     @staticmethod
@@ -1122,48 +911,19 @@ class LigerMHCCoeffsFunction(torch.autograd.Function):
 
         # (2) split + sigmoid + sinkhorn
         ctx.rms_eps = float(rms_eps)
-        need_hist = any(ctx.needs_input_grad)
-        if need_hist:
-            h_pre, h_post, h_res, hist = mhc_split_sinkhorn_fwd(
-                mix,
-                b,
-                alpha_pre,
-                alpha_post,
-                alpha_res,
-                tmax=int(tmax),
-                pre_eps=float(pre_eps),
-                sinkhorn_eps=float(sinkhorn_eps),
-                post_mult=float(post_mult),
-                return_hist=True,
-            )
-        else:
-            h_pre, h_post, h_res = mhc_split_sinkhorn_fwd(
-                mix,
-                b,
-                alpha_pre,
-                alpha_post,
-                alpha_res,
-                tmax=int(tmax),
-                pre_eps=float(pre_eps),
-                sinkhorn_eps=float(sinkhorn_eps),
-                post_mult=float(post_mult),
-            )
-            hist = None
-
-        # Save for backward
-        if hist is not None:
-            ctx.save_for_backward(x_mat, phi, b, mix, invr, alpha_pre, alpha_post, alpha_res, hist)
-        else:
-            ctx.save_for_backward(x_mat, phi, b, mix, invr, alpha_pre, alpha_post, alpha_res)
-        ctx.meta = (
-            x_shape,
-            HC,
-            C,
-            int(tmax),
-            float(sinkhorn_eps),
-            float(post_mult),
-            hist is not None,
+        h_pre, h_post, h_res = mhc_split_sinkhorn_fwd(
+            mix,
+            b,
+            alpha_pre,
+            alpha_post,
+            alpha_res,
+            tmax=int(tmax),
+            pre_eps=float(pre_eps),
+            sinkhorn_eps=float(sinkhorn_eps),
+            post_mult=float(post_mult),
         )
+        ctx.save_for_backward(x_mat, phi, b, mix, invr, alpha_pre, alpha_post, alpha_res)
+        ctx.meta = (x_shape, HC, int(tmax), float(pre_eps), float(sinkhorn_eps), float(post_mult))
 
         # Reshape to original leading dims
         outer = x_shape[:-2]
@@ -1181,13 +941,9 @@ class LigerMHCCoeffsFunction(torch.autograd.Function):
         grad_h_post: torch.Tensor | None,
         grad_h_res: torch.Tensor | None,
     ):
-        saved = ctx.saved_tensors
-        x_shape, HC, C, tmax, sinkhorn_eps, post_mult, has_hist = ctx.meta
-        if has_hist:
-            x_mat, phi, b, mix, invr, alpha_pre, alpha_post, alpha_res, hist = saved
-        else:
-            x_mat, phi, b, mix, invr, alpha_pre, alpha_post, alpha_res = saved
-            hist = None
+        x_shape, HC, tmax, pre_eps, sinkhorn_eps, post_mult = ctx.meta
+        x_mat, phi, b, mix, invr, alpha_pre, alpha_post, alpha_res = ctx.saved_tensors
+
         N = x_mat.shape[0]
         M = mix.shape[1]
         assert M == HC * HC + 2 * HC
@@ -1210,71 +966,20 @@ class LigerMHCCoeffsFunction(torch.autograd.Function):
         else:
             gh_res = torch.zeros((N, HC, HC), device=mix.device, dtype=torch.float32)
 
-        # --- Sinkhorn backward -> grad logits for residual matrix
-        if need_res:
-            grad_res_logits = mhc_sinkhorn_bwd(
-                mix,
-                b,
-                alpha_res,
-                gh_res,
-                tmax=tmax,
-                sinkhorn_eps=sinkhorn_eps,
-                hist=hist,
-            )  # [N, HC, HC] fp32
-        else:
-            grad_res_logits = gh_res
-
-        # --- Pre/post derivatives (sigmoid)
-        mix_pre = mix[:, :HC]
-        mix_post = mix[:, HC : 2 * HC]
-        mix_res = mix[:, 2 * HC :]
-
-        b_pre = b[:HC]
-        b_post = b[HC : 2 * HC]
-        if need_pre:
-            pre_logits = mix_pre * alpha_pre + b_pre
-            pre_sig = torch.sigmoid(pre_logits)
-            grad_pre_logits = gh_pre * (pre_sig * (1.0 - pre_sig))  # [N,HC]
-        else:
-            grad_pre_logits = gh_pre
-
-        if need_post:
-            post_logits = mix_post * alpha_post + b_post
-            post_sig = torch.sigmoid(post_logits)
-            grad_post_logits = gh_post * (post_mult * post_sig * (1.0 - post_sig))  # [N,HC]
-        else:
-            grad_post_logits = gh_post
-
-        grad_res_logits_flat = grad_res_logits.reshape(N, HC * HC)
-
-        # --- Grad w.r.t mix
-        grad_mix = torch.empty_like(mix)
-        grad_mix[:, :HC] = grad_pre_logits * alpha_pre
-        grad_mix[:, HC : 2 * HC] = grad_post_logits * alpha_post
-        grad_mix[:, 2 * HC :] = grad_res_logits_flat * alpha_res
-
-        # --- Grad w.r.t b
-        grad_b = torch.zeros_like(b, dtype=torch.float32)
-        if need_pre:
-            grad_b[:HC] = grad_pre_logits.sum(dim=0)
-        if need_post:
-            grad_b[HC : 2 * HC] = grad_post_logits.sum(dim=0)
-        if need_res:
-            grad_b[2 * HC :] = grad_res_logits_flat.sum(dim=0)
-
-        # --- Grad w.r.t alphas
-        if need_pre:
-            grad_alpha_pre = (grad_pre_logits * mix_pre).sum()
-        else:
-            grad_alpha_pre = torch.zeros((), device=mix.device, dtype=torch.float32)
-        if need_post:
-            grad_alpha_post = (grad_post_logits * mix_post).sum()
-        else:
-            grad_alpha_post = torch.zeros((), device=mix.device, dtype=torch.float32)
-        if need_res:
-            grad_alpha_res = (grad_res_logits_flat * mix_res).sum()
-        else:
-            grad_alpha_res = torch.zeros((), device=mix.device, dtype=torch.float32)
+        grad_mix, grad_b, grad_alpha_pre, grad_alpha_post, grad_alpha_res = mhc_split_sinkhorn_bwd(
+            mix,
+            b,
+            alpha_pre,
+            alpha_post,
+            alpha_res,
+            gh_pre,
+            gh_post,
+            gh_res,
+            pre_eps=pre_eps,
+            sinkhorn_eps=sinkhorn_eps,
+            post_mult=post_mult,
+            tmax=tmax,
+        )
 
         # --- Grad w.r.t x and phi via fused mm+norm backward
         grad_x_mat, grad_phi = mhc_mm_norm_bwd(
