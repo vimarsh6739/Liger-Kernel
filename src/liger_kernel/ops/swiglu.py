@@ -51,11 +51,7 @@ def _swiglu_tile_settings(n_cols):
 
 @triton.jit
 def silu(x):
-    # Bound the exponential in both directions. Differentiating
-    # 1 / (1 + exp(-x)) directly can give 0 * inf for large negative gates.
-    positive = x >= 0.0
-    z = tl.exp(tl.where(positive, -x, x))
-    return x * (tl.where(positive, 1.0, z) / (z + 1.0))
+    return x * tl.sigmoid(x)
 
 
 # NOTE on `gate_multiplier.to(tl.float32)` below: scalar kernel params are
