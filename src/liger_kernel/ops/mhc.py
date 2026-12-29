@@ -105,6 +105,9 @@ def _mhc_mm_norm_fwd_kernel(
         )
         if CAST_FP32:
             phi = phi.to(tl.float32)
+        else:
+            # VTC accumulates dphi into an FP32 shadow across token tiles.
+            phi = phi.to(x.dtype)
 
         acc += tl.dot(x, phi)
 
@@ -183,130 +186,9 @@ def mhc_mm_norm_fwd(
     return out_mix, out_invr
 
 
-# -------------------------------------------------------------------------------------------------
-# Backward for fused (x @ phi) + RMS scalar
-#
-# mix = (x @ phi) * invr
-# invr = rsqrt(mean(x^2) + eps)
-#
-# Given grad_mix, compute:
-#   grad_z   = grad_mix * invr
-#   g        = sum(grad_mix * (mix / invr)) = sum(grad_mix * mix) / invr
-#   factor   = -(g / K) * invr^3
-#   grad_x   = grad_z @ phi^T + factor * x
-#   grad_phi = x^T @ grad_z
-#
-# grad_phi is accumulated into FP32 with atomic adds (split over N-chunks).
-# -------------------------------------------------------------------------------------------------
-
-
-@triton.jit
-def _mhc_mm_norm_bwd_fused_kernel(
-    x_ptr,
-    phi_ptr,
-    mix_ptr,
-    invr_ptr,
-    grad_mix_ptr,
-    grad_x_ptr,
-    grad_phi_ptr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    M: tl.constexpr,
-    stride_xn: tl.constexpr,
-    stride_xk: tl.constexpr,
-    stride_phik: tl.constexpr,
-    stride_phim: tl.constexpr,
-    stride_mn: tl.constexpr,
-    stride_mm: tl.constexpr,
-    stride_invr: tl.constexpr,
-    stride_gmn: tl.constexpr,
-    stride_gmm: tl.constexpr,
-    stride_gxn: tl.constexpr,
-    stride_gxk: tl.constexpr,
-    stride_gpk: tl.constexpr,
-    stride_gpm: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    CAST_FP32: tl.constexpr,
-):
-    pid_n = tl.program_id(0).to(tl.int64)
-    pid_k = tl.program_id(1)
-
-    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
-
-    invr = tl.load(invr_ptr + n_offs * stride_invr, mask=n_offs < N, other=0.0).to(tl.float32)
-
-    x = tl.load(
-        x_ptr + n_offs[:, None] * stride_xn + k_offs[None, :] * stride_xk,
-        mask=(n_offs[:, None] < N) & (k_offs[None, :] < K),
-        other=0.0,
-    )
-    if CAST_FP32:
-        x = x.to(tl.float32)
-        x_f = x
-    else:
-        x_f = x.to(tl.float32)
-
-    acc = tl.zeros((BLOCK_N, BLOCK_K), tl.float32)
-    g_acc = tl.zeros((BLOCK_N,), tl.float32)
-
-    for m0 in tl.static_range(0, M, BLOCK_M):
-        m_offs = m0 + tl.arange(0, BLOCK_M)
-
-        grad_mix = tl.load(
-            grad_mix_ptr + n_offs[:, None] * stride_gmn + m_offs[None, :] * stride_gmm,
-            mask=(n_offs[:, None] < N) & (m_offs[None, :] < M),
-            other=0.0,
-        ).to(tl.float32)
-
-        mix = tl.load(
-            mix_ptr + n_offs[:, None] * stride_mn + m_offs[None, :] * stride_mm,
-            mask=(n_offs[:, None] < N) & (m_offs[None, :] < M),
-            other=0.0,
-        ).to(tl.float32)
-
-        g_acc += tl.sum(grad_mix * mix, axis=1)
-
-        phi = tl.load(
-            phi_ptr + k_offs[:, None] * stride_phik + m_offs[None, :] * stride_phim,
-            mask=(k_offs[:, None] < K) & (m_offs[None, :] < M),
-            other=0.0,
-        )
-        if CAST_FP32:
-            phi = phi.to(tl.float32)
-            grad_z = grad_mix * invr[:, None]
-        else:
-            grad_z = (grad_mix * invr[:, None]).to(phi.dtype)
-
-        acc += tl.dot(grad_z, tl.trans(phi))
-
-        dphi = tl.dot(tl.trans(x), grad_z)
-        tl.atomic_add(
-            grad_phi_ptr + k_offs[:, None] * stride_gpk + m_offs[None, :] * stride_gpm,
-            dphi,
-            mask=(k_offs[:, None] < K) & (m_offs[None, :] < M),
-        )
-
-    g = g_acc / invr
-    invr3 = invr * invr * invr
-    factor = (-g * invr3) / K
-
-    gx = acc + x_f * factor[:, None]
-
-    if CAST_FP32:
-        tl.store(
-            grad_x_ptr + n_offs[:, None] * stride_gxn + k_offs[None, :] * stride_gxk,
-            gx,
-            mask=(n_offs[:, None] < N) & (k_offs[None, :] < K),
-        )
-    else:
-        tl.store(
-            grad_x_ptr + n_offs[:, None] * stride_gxn + k_offs[None, :] * stride_gxk,
-            gx.to(x.dtype),
-            mask=(n_offs[:, None] < N) & (k_offs[None, :] < K),
-        )
+_mhc_mm_norm_vjp = vtc.autodiff(
+    _mhc_mm_norm_fwd_kernel, fast_math=True, zeroed_grad_args=("x_ptr", "phi_ptr"), saved_output_args=("invr_ptr",)
+)
 
 
 def mhc_mm_norm_bwd(
@@ -316,6 +198,7 @@ def mhc_mm_norm_bwd(
     invr: torch.Tensor,
     grad_mix: torch.Tensor,
     *,
+    eps: float = 1e-6,
     out_grad_x: Optional[torch.Tensor] = None,
     out_grad_phi: Optional[torch.Tensor] = None,
     block_n: int = 32,
@@ -352,21 +235,21 @@ def mhc_mm_norm_bwd(
     assert invr.shape == (N,)
 
     if out_grad_x is None:
-        out_grad_x = torch.empty_like(x)
+        out_grad_x = torch.zeros_like(x)
+    else:
+        out_grad_x.zero_()
     if out_grad_phi is None:
-        out_grad_phi = torch.zeros((K, M), device=x.device, dtype=torch.float32)
+        out_grad_phi = torch.zeros_like(phi, dtype=torch.float32)
+    else:
+        out_grad_phi.zero_()
 
-    use_tc = (x.dtype == phi.dtype) and (x.dtype in (torch.float16, torch.bfloat16))
-
-    grid = (triton.cdiv(N, block_n), triton.cdiv(K, block_k))
-    _mhc_mm_norm_bwd_fused_kernel[grid](
-        x,
-        phi,
-        mix,
-        invr,
-        grad_mix,
-        out_grad_x,
-        out_grad_phi,
+    use_tc = x.dtype == phi.dtype and x.dtype in (torch.float16, torch.bfloat16)
+    grid = (triton.cdiv(N, block_n), triton.cdiv(M, block_m))
+    _mhc_mm_norm_vjp[grid](
+        vtc.Duplicated(x, out_grad_x),
+        vtc.Duplicated(phi.float(), out_grad_phi),
+        vtc.DuplicatedNoNeed.from_seed(grad_mix),
+        vtc.Const(invr),
         N=N,
         K=K,
         M=M,
@@ -374,25 +257,16 @@ def mhc_mm_norm_bwd(
         stride_xk=x.stride(1),
         stride_phik=phi.stride(0),
         stride_phim=phi.stride(1),
-        stride_mn=mix.stride(0),
-        stride_mm=mix.stride(1),
-        stride_invr=invr.stride(0),
-        stride_gmn=grad_mix.stride(0),
-        stride_gmm=grad_mix.stride(1),
-        stride_gxn=out_grad_x.stride(0),
-        stride_gxk=out_grad_x.stride(1),
-        stride_gpk=out_grad_phi.stride(0),
-        stride_gpm=out_grad_phi.stride(1),
+        stride_mn=grad_mix.stride(0),
+        stride_mm=grad_mix.stride(1),
+        eps=eps,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         BLOCK_M=block_m,
         CAST_FP32=not use_tc,
         num_warps=num_warps,
     )
-
-    if out_grad_phi.dtype != phi.dtype:
-        out_grad_phi = out_grad_phi.to(phi.dtype)
-    return out_grad_x, out_grad_phi
+    return out_grad_x, out_grad_phi.to(phi.dtype)
 
 
 # -------------------------------------------------------------------------------------------------
@@ -1247,6 +1121,7 @@ class LigerMHCCoeffsFunction(torch.autograd.Function):
         mix, invr = mhc_mm_norm_fwd(x_mat, phi, eps=float(rms_eps))
 
         # (2) split + sigmoid + sinkhorn
+        ctx.rms_eps = float(rms_eps)
         need_hist = any(ctx.needs_input_grad)
         if need_hist:
             h_pre, h_post, h_res, hist = mhc_split_sinkhorn_fwd(
@@ -1408,6 +1283,7 @@ class LigerMHCCoeffsFunction(torch.autograd.Function):
             mix,
             invr,
             grad_mix,
+            eps=ctx.rms_eps,
         )
 
         # Reshape to original shape
