@@ -66,44 +66,7 @@ def _dyt_fwd_kernel(
     tl.store(Y + offsets, y, mask=mask)
 
 
-class _DyTReverse:
-    """Expose tensor arguments to Triton's tuner and reset hooks before binding activities."""
-
-    fn = triton.jit(_dyt_fwd_kernel.fn.fn)
-    arg_names = ["X", "DY", "Alpha", "Gamma", "Beta", "DX", "DA", "DG", "DB", "N", "M", "BLOCK_N", "BLOCK_M"]
-
-    def __init__(self):
-        self.vjp = vtc.autodiff(self.fn, fast_math=True, zeroed_grad_args=("X",))
-
-    def run(self, X, DY, Alpha, Gamma, Beta, DX, DA, DG, DB, N, M, *, grid, **options):
-        if callable(grid):
-            grid = grid(options)
-        return self.vjp.run(
-            vtc.Duplicated(X, DX),
-            vtc.DuplicatedNoNeed.from_seed(DY),
-            vtc.Duplicated(Alpha, DA),
-            vtc.Duplicated(Gamma, DG),
-            vtc.Duplicated(Beta, DB) if Beta is not None else None,
-            Beta is not None,
-            N,
-            M=M,
-            grid=grid,
-            **options,
-        )
-
-    def warmup(self, *args, **kwargs):
-        return self.run(*args, warmup=True, **kwargs)
-
-
-def _bench_dyt_vjp(kernel_call, quantiles):
-    # The graph timer starts its warmup on a new stream. A reset hook
-    # can overwrite storage still in use by earlier work on the caller's
-    # stream. Wait only on a tuning miss, before entering the timer.
-    torch.cuda.current_stream().synchronize()
-    return triton.testing.do_bench_cudagraph(kernel_call, quantiles=quantiles)
-
-
-_dyt_vjp = triton.autotune(
+_dyt_reverse = triton.autotune(
     configs=[
         triton.Config({"BLOCK_M": bm, "BLOCK_N": bn}, num_stages=1, num_warps=4)
         for bm, bn in [
@@ -117,10 +80,10 @@ _dyt_vjp = triton.autotune(
     ],
     # Compare generated kernels on device. Timing the Python launch
     # overhead can select contended single-row reductions on large inputs.
-    do_bench=_bench_dyt_vjp if torch.version.cuda is not None else None,
+    do_bench=triton.testing.do_bench_cudagraph if torch.version.cuda is not None else None,
     key=["M", "N"],
-    reset_to_zero=["DX", "DA", "DG", "DB"],
-)(_DyTReverse())
+)(_dyt_fwd_kernel.fn)
+_dyt_vjp = vtc.autodiff(_dyt_reverse, fast_math=True, zeroed_grad_args=("X",))
 
 
 def liger_dyt_fwd(x, alpha, gamma, beta):
@@ -158,17 +121,14 @@ def liger_dyt_bwd(dy, x, alpha, gamma, beta):
         return triton.cdiv(m, meta["BLOCK_M"]), triton.cdiv(n, meta["BLOCK_N"])
 
     _dyt_vjp[grid](
-        rows,
-        dy.view_as(rows),
-        alpha.float(),
-        gamma.float(),
-        beta.float() if beta is not None else None,
-        dx,
-        da,
-        dg,
-        db,
+        vtc.Duplicated(rows, dx),
+        vtc.DuplicatedNoNeed.from_seed(dy.view_as(rows)),
+        vtc.Duplicated(alpha, da),
+        vtc.Duplicated(gamma, dg),
+        vtc.Duplicated(beta, db) if beta is not None else None,
+        beta is not None,
         n,
-        m,
+        M=m,
     )
     return dx.view_as(x), da.to(alpha.dtype), dg.to(gamma.dtype), db.to(beta.dtype) if beta is not None else None
 
