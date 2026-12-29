@@ -22,6 +22,7 @@ def _jsd_kernel(
     Y_stride,
     loss_ptr,
     loss_stride,
+    tile_sum_ptr,
     label_ptr,
     beta: tl.constexpr,
     n_non_ignore: int,
@@ -41,44 +42,48 @@ def _jsd_kernel(
         if tl.load(label_ptr + pid) == ignore_index:
             return
 
-    for i in range(0, n_cols, BLOCK_SIZE):
-        offsets = i + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < n_cols
-        X = tl.load(X_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-        Y = tl.load(Y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    offsets = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_cols
+    X = tl.load(X_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    Y = tl.load(Y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
 
-        if beta == 0.0:  # forward KL
-            Y_max = tl.max(Y, axis=0)
-            Y_shifted = Y - Y_max
-            Y_prob = tl.exp(Y_shifted) * tl.exp(Y_max)  # Compensate for the shift
-            loss = Y_prob * (Y - X)
-        elif beta == 1.0:  # reverse KL
-            X_max = tl.max(X, axis=0)
-            X_shifted = X - X_max
-            X_prob = tl.exp(X_shifted) * tl.exp(X_max)  # Compensate for the shift
-            loss = X_prob * (X - Y)
-        else:
-            max_val = tl.maximum(X, Y)
-            X_shifted = X - max_val
-            Y_shifted = Y - max_val
+    if beta == 0.0:  # forward KL
+        Y_max = tl.max(Y, axis=0)
+        Y_shifted = Y - Y_max
+        Y_prob = tl.exp(Y_shifted) * tl.exp(Y_max)  # Compensate for the shift
+        loss = Y_prob * (Y - X)
+    elif beta == 1.0:  # reverse KL
+        X_max = tl.max(X, axis=0)
+        X_shifted = X - X_max
+        X_prob = tl.exp(X_shifted) * tl.exp(X_max)  # Compensate for the shift
+        loss = X_prob * (X - Y)
+    else:
+        max_val = tl.maximum(X, Y)
+        X_shifted = X - max_val
+        Y_shifted = Y - max_val
 
-            # Compute log(M) before rescaling to probability space. Computing M
-            # directly can underflow to zero for low-probability vocabulary blocks.
-            M_shifted = beta * tl.exp(Y_shifted) + (1 - beta) * tl.exp(X_shifted)
-            log_M = max_val + tl.log(M_shifted)
+        # Compute log(M) before rescaling to probability space. Computing M
+        # directly can underflow to zero for low-probability vocabulary blocks.
+        M_shifted = beta * tl.exp(Y_shifted) + (1 - beta) * tl.exp(X_shifted)
+        log_M = max_val + tl.log(M_shifted)
 
-            Q = tl.exp(X)
-            P = tl.exp(Y)
-            beta_P = beta * P
-            one_minus_beta_Q = (1 - beta) * Q
+        Q = tl.exp(X)
+        P = tl.exp(Y)
+        beta_P = beta * P
+        one_minus_beta_Q = (1 - beta) * Q
 
-            loss = beta_P * (Y - log_M) + one_minus_beta_Q * (X - log_M)
+        loss = beta_P * (Y - log_M) + one_minus_beta_Q * (X - log_M)
 
-        # Pre-compute scaling factor
-        scale = 1.0 / n_non_ignore
-        loss = loss * scale
+    # Pre-compute scaling factor
+    scale = 1.0 / n_non_ignore
+    loss = loss * scale
 
-        tl.store(loss_ptr + offsets, loss, mask=mask)
+    tl.store(loss_ptr + offsets, loss, mask=mask)
+    # The caller sums the entire loss. Seed one scalar per tile and
+    # ask AD to omit that scalar's store. The full, passive loss stays
+    # available for the public primitive without a full-size seed.
+    tile = pid * tl.cdiv(n_cols, BLOCK_SIZE) + tl.program_id(1)
+    tl.store(tile_sum_ptr + tile, tl.sum(tl.where(mask, loss, 0.0), axis=0))
 
 
 _jsd_reverse = vtc.autodiff(_jsd_kernel, fast_math=True, zeroed_grad_args=("X_ptr",))

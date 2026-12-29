@@ -365,3 +365,26 @@ def test_fused_linear_jsd_routes_through_dispatch(impl, dtype, monkeypatch):
     loss.backward()
     assert student_input.grad is not None
     assert torch.isfinite(student_input.grad).all().item()
+
+
+def test_jsd_loss_and_grad_masked_tail():
+    # Direct clients consume every loss entry, even though the training
+    # VJP is seeded once per tile. Ignored rows must write exact zeros.
+    generator = torch.Generator().manual_seed(13)
+    log_q = torch.randn(3, 1031, generator=generator).log_softmax(-1)
+    log_p = torch.randn(3, 1031, generator=generator).log_softmax(-1)
+    ref = log_q.double().requires_grad_()
+    target = log_p.double()
+    mixture = ((target.exp() + ref.exp()) * 0.5).log()
+    expected = 0.5 * (target.exp() * (target - mixture) + ref.exp() * (ref - mixture)) / 2
+    expected = expected * torch.tensor([1, 0, 1])[:, None]
+    grad = torch.autograd.grad(expected.sum(), ref)[0]
+
+    x = log_q.cuda()
+    labels = torch.tensor([2, -100, 7], device="cuda")
+    loss, dx = dispatch("jsd_loss_and_grad", x, log_p.cuda(), labels, 0.5, -100, 2.0, impl="nvidia-triton")
+    assert dx is x
+    torch.testing.assert_close(loss.cpu(), expected.float(), atol=2e-8, rtol=2e-5)
+    torch.testing.assert_close(dx.cpu(), grad.float(), atol=2e-8, rtol=2e-5)
+    assert torch.count_nonzero(loss[1]) == 0
+    assert torch.count_nonzero(dx[1]) == 0

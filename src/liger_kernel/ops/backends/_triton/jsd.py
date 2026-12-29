@@ -79,7 +79,7 @@ def _next_pow2(n: int) -> int:
     return 1 << (n - 1).bit_length()
 
 
-_JSD_TRITON_BLOCK_SIZE = 4096
+_JSD_TRITON_BLOCK_SIZE = 1024
 
 
 @register_op(
@@ -135,12 +135,15 @@ def jsd_loss_and_grad_triton(
 
     # Compute the loss and the unit-seeded gradient together. Keep the
     # primal disjoint during AD, then honor the dispatcher's in-place API.
-    _jsd_reverse[(BT,)](
+    grid = (BT, (V + BLOCK_SIZE - 1) // BLOCK_SIZE)
+    seed = torch.ones(grid, dtype=torch.float32, device=student_prob.device)
+    _jsd_reverse[grid](
         X_ptr=vtc.Duplicated(student_prob, dx),
         X_stride=student_prob.stride(-2),
         Y_ptr=vtc.Const(teacher_prob),
         Y_stride=teacher_prob.stride(-2),
-        loss_ptr=vtc.Duplicated(loss, torch.ones_like(loss)),
+        loss_ptr=vtc.Const(loss),
+        tile_sum_ptr=vtc.DuplicatedNoNeed.from_seed(seed),
         loss_stride=loss.stride(-2),
         label_ptr=vtc.Const(shift_labels) if has_label else None,
         beta=beta,
