@@ -165,6 +165,7 @@ def _block_rms_norm_forward_kernel(
     BLOCK_SIZE: tl.constexpr,
     BLOCK_ROW: tl.constexpr,
     WEIGHT_DTYPE: tl.constexpr = None,
+    WEIGHT_GROUPS: tl.constexpr = 1,
 ):
     """
     y_i = (x_i / (RMS)) * (offset + wi), RMS = sqrt(sum(x_i^2) / N)
@@ -187,6 +188,8 @@ def _block_rms_norm_forward_kernel(
     )
     X_row_dtype = X_row.dtype
     if elementwise_affine:
+        if WEIGHT_GROUPS > 1:
+            W_ptr += (tl.program_id(0) % WEIGHT_GROUPS) * W_row_stride
         W_row = tl.load(W_ptr + col_offsets, mask=col_mask, other=0)
 
     # On Llama, only rstd is computed on fp32
@@ -335,23 +338,37 @@ def rms_norm_backward(dY, X, W, RSTD, eps, offset, casting_mode, BLOCK_SIZE, num
     n_rows, n_cols = X.shape
     dy = dY.view(n_rows, n_cols)
     dx = torch.zeros_like(X)
-    # All rows contribute to the same weight. Keep the reduction in FP32.
-    dw = torch.zeros_like(W, dtype=torch.float32) if needs_dw else None
-    if BLOCK_SIZE > 256 or n_rows < 4096 * 8 or row_mode:
+    weight = W.float() if needs_dw else W
+    # The weight is shared across all rows. For wide reductions combine
+    # rows locally first, then distribute the remaining atomic updates over
+    # a few copies of the weight. Sum the partial gradients in FP32.
+    grouped = needs_dw and not row_mode and n_rows >= 512 and 256 < BLOCK_SIZE <= 4096
+    if grouped:
+        groups = 8
+        weight = weight.repeat(groups, 1)
+        block_row = min(16, 16384 // BLOCK_SIZE)
+        num_warps = 8
+    elif BLOCK_SIZE <= 256 and n_rows >= 4096 * 8 and not row_mode:
+        block_row = 16
+    else:
+        block_row = 1
+    dw = torch.zeros_like(weight) if needs_dw else None
+    if block_row == 1:
         vjp, grid = _rms_norm_vjp, (n_rows,)
         options = {}
     else:
-        block_row = 16
         vjp, grid = _block_rms_norm_vjp, (triton.cdiv(n_rows, block_row),)
         options = {"n_rows": n_rows, "BLOCK_ROW": block_row}
+        if grouped:
+            options["WEIGHT_GROUPS"] = groups
     with device_context(X.device):
         vjp[grid](
             vtc.DuplicatedNoNeed.from_seed(dy),
             dy.stride(0),
             vtc.Duplicated(X, dx),
             X.stride(0),
-            vtc.Duplicated(W.float(), dw) if needs_dw else vtc.Const(W),
-            W.stride(0) if W is not None else 0,
+            vtc.Duplicated(weight, dw) if needs_dw else vtc.Const(weight),
+            weight.stride(0) if weight is not None else 0,
             vtc.Const(RSTD),
             RSTD.stride(0),
             n_cols=n_cols,
@@ -364,6 +381,8 @@ def rms_norm_backward(dY, X, W, RSTD, eps, offset, casting_mode, BLOCK_SIZE, num
             num_warps=num_warps,
             **options,
         )
+    if grouped:
+        dw = dw.sum(0)
     if in_place:
         dx = dy.copy_(dx)
     return dx.view_as(dY), dw.to(W.dtype) if needs_dw else None

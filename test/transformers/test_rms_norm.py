@@ -396,3 +396,20 @@ def test_torch_compile_backward_matches_eager(dtype):
     model(x1).sum().backward()
     compiled(x2).sum().backward()
     torch.testing.assert_close(x2.grad, x1.grad, atol=1e-2, rtol=1e-2)
+
+
+def test_grouped_rms_norm_weight_gradient():
+    # Neither dimension is a multiple of the tile size. Reuse the
+    # weights over enough rows to exercise all partial accumulators.
+    torch.manual_seed(42)
+    x = torch.randn((523, 1003), device="cuda", requires_grad=True)
+    w = torch.randn(x.shape[1], device="cuda", requires_grad=True)
+    seed = torch.randn_like(x)
+    out = LigerRMSNormFunction.apply(x, w, 1e-6, 0.0, "llama", False, None)
+    actual = torch.autograd.grad(out, (x, w), seed)
+    ref_x = x.detach().double().requires_grad_()
+    ref_w = w.detach().double().requires_grad_()
+    ref = torch.nn.functional.rms_norm(ref_x, (x.shape[1],), ref_w, 1e-6)
+    expected = torch.autograd.grad(ref, (ref_x, ref_w), seed.double())
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got, want.float(), rtol=1e-5, atol=2e-5)
