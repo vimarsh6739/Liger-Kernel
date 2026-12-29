@@ -7,9 +7,9 @@ import vtc
 @triton.jit
 def _triton_rope(
     q_ptr,
-    q_row_stride,
+    q_row_stride: tl.constexpr,
     k_ptr,
-    k_row_stride,
+    k_row_stride: tl.constexpr,
     cos,
     cos_row_stride,
     sin,
@@ -26,6 +26,8 @@ def _triton_rope(
     pad_rd: tl.constexpr,
     rd: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    q_dst=None,
+    k_dst=None,
 ):
     # q size: (bsz, seq_len, num_q_heads, head_dim)
     # q stride: (seq_len * num_q_heads * head_dim, num_q_heads * head_dim, head_dim, 1)
@@ -38,7 +40,9 @@ def _triton_rope(
 
     # locate start address
     q_ptr = q_ptr + pid * q_row_stride
+    q_out = q_ptr if q_dst is None else q_dst + pid * q_row_stride
     k_ptr = k_ptr + pid * k_row_stride
+    k_out = k_ptr if k_dst is None else k_dst + pid * k_row_stride
 
     # ####################################################################
     # get the cos(mθ_{i...d/2}) and sin(mθ_{i...d/2}) for token position
@@ -93,17 +97,30 @@ def _triton_rope(
 
     # y = [x1, x2] * [cos, cos] + [-x2, x1] * [sin, sin]
     new_q_tile_1 = q_tile_1 * cos_row - q_tile_2 * sin_row
-    tl.store(q_ptr + first_half_q_offsets, new_q_tile_1, mask=first_q_mask)
+    tl.store(q_out + first_half_q_offsets, new_q_tile_1, mask=first_q_mask)
     new_q_tile_2 = q_tile_2 * cos_row + q_tile_1 * sin_row
-    tl.store(q_ptr + second_half_q_offsets, new_q_tile_2, mask=second_q_mask)
+    tl.store(q_out + second_half_q_offsets, new_q_tile_2, mask=second_q_mask)
 
     new_k_tile_1 = k_tile_1 * cos_row - k_tile_2 * sin_row
-    tl.store(k_ptr + first_half_k_offsets, new_k_tile_1, mask=first_k_mask)
+    tl.store(k_out + first_half_k_offsets, new_k_tile_1, mask=first_k_mask)
     new_k_tile_2 = k_tile_2 * cos_row + k_tile_1 * sin_row
-    tl.store(k_ptr + second_half_k_offsets, new_k_tile_2, mask=second_k_mask)
+    tl.store(k_out + second_half_k_offsets, new_k_tile_2, mask=second_k_mask)
+
+    if rd < hd and q_dst is not None:
+        # A partial rotation leaves the suffix unchanged in place.
+        # The separate-output primal must copy it explicitly.
+        tail = rd + tl.arange(0, pad_hd)[None, :]
+        q_heads = tl.arange(0, pad_n_qh)[:, None]
+        k_heads = tl.arange(0, pad_n_kh)[:, None]
+        q_offsets = q_heads * hd + tail
+        k_offsets = k_heads * hd + tail
+        q_mask = (q_heads < n_qh) & (tail < hd)
+        k_mask = (k_heads < n_kh) & (tail < hd)
+        tl.store(q_out + q_offsets, tl.load(q_ptr + q_offsets, q_mask, 0), q_mask)
+        tl.store(k_out + k_offsets, tl.load(k_ptr + k_offsets, k_mask, 0), k_mask)
 
 
-_rope_vjp = vtc.autodiff(_triton_rope, fast_math=True)
+_rope_vjp = vtc.autodiff(_triton_rope, fast_math=True, zeroed_grad_args=("q_ptr", "k_ptr"))
 
 
 def _resolve_rotary_dim(cos, head_dim, rotary_dim):
@@ -233,13 +250,14 @@ def rope_backward(dq, dk, cos, sin, position_ids=None, unsqueeze_dim=1, rotary_d
     cos = cos.contiguous()
     sin = sin.contiguous()
 
-    # With fixed frequencies this map is linear in Q and K. Evaluate
-    # its in-place VJP at zero, using private seeds as the input shadows.
-    dq, dk = dq.clone(), dk.clone()
+    # The projection is linear in Q and K. Separate the VJP outputs
+    # so the forward rotations are dead. The VJP needs neither primal
+    # input, so their storage can be shared with the output seeds.
+    grad_q, grad_k = torch.zeros_like(dq), torch.zeros_like(dk)
     _rope_vjp[(n_row,)](
-        vtc.Duplicated(torch.zeros_like(dq), dq),
+        vtc.Duplicated(dq, grad_q),
         dq_row_stride,
-        vtc.Duplicated(torch.zeros_like(dk), dk),
+        vtc.Duplicated(dk, grad_k),
         dk_row_stride,
         vtc.Const(cos),
         cos.stride(-2),
@@ -257,8 +275,10 @@ def rope_backward(dq, dk, cos, sin, position_ids=None, unsqueeze_dim=1, rotary_d
         pad_rd,
         rotary_dim,
         BLOCK_SIZE=BLOCK_SIZE,
+        q_dst=vtc.DuplicatedNoNeed.from_seed(dq),
+        k_dst=vtc.DuplicatedNoNeed.from_seed(dk),
     )
-    return dq.transpose(1, 2), dk.transpose(1, 2)
+    return grad_q.transpose(1, 2), grad_k.transpose(1, 2)
 
 
 class LigerRopeFunction(torch.autograd.Function):
