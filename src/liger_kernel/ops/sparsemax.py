@@ -3,6 +3,7 @@ from typing import Tuple
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from liger_kernel.ops.utils import calculate_settings
 from liger_kernel.ops.utils import ensure_contiguous
@@ -18,44 +19,13 @@ def _sparsemax_forward_kernel(
     o_stride_row,
     n_cols,
     BLOCK_SIZE: tl.constexpr,
-    num_warps: tl.constexpr,
 ):
     pid_row = tl.program_id(0).to(tl.int64)
     ptr_x_data_row = x_ptr + pid_row * x_stride_row
-    ptr_sorted_x_data_row = sorted_x_ptr + pid_row * sorted_x_stride_row
     ptr_output_row = o_ptr + pid_row * o_stride_row
 
     offs = tl.arange(0, BLOCK_SIZE)
     mask = offs < n_cols
-
-    z_sorted_block = tl.load(
-        ptr_sorted_x_data_row + offs,
-        mask=mask,
-        other=-float("inf"),
-        cache_modifier=".cg",
-    ).to(tl.float32)
-
-    # sparsemax is shift-invariant: subtract the row max so that a large common offset does not
-    # absorb the "- 1" in the threshold (rows whose max is not finite are left unshifted)
-    z_max = tl.load(ptr_sorted_x_data_row).to(tl.float32)
-    z_max = tl.where(tl.abs(z_max) < float("inf"), z_max, 0.0)
-    z_sorted_block = z_sorted_block - z_max
-
-    z_valid = tl.where(mask, z_sorted_block, 0.0)
-    cssv = tl.cumsum(z_valid, 0)
-
-    r = (offs + 1).to(tl.float32)
-    t_vec = (cssv - 1.0) / r
-
-    support = (z_sorted_block > t_vec) & mask
-
-    k_int = tl.sum(support.to(tl.int32), 0)
-    k_clamped_int = tl.maximum(k_int, 1)
-    k = k_clamped_int.to(tl.float32)
-
-    s = tl.sum(tl.where(support, z_sorted_block, 0.0), 0)
-
-    tau = (s - 1.0) / k
 
     x_block = tl.load(
         ptr_x_data_row + offs,
@@ -64,7 +34,44 @@ def _sparsemax_forward_kernel(
         cache_modifier=".cg",
     ).to(tl.float32)
 
-    y = tl.maximum((x_block - z_max) - tau, 0.0)
+    if sorted_x_ptr is None:
+        # A simplex projection is idempotent. On the face selected in
+        # forward it is affine with a constant Jacobian. Project the saved
+        # result on that same face, without differentiating through a sort.
+        support = (x_block > 0.0) & mask
+        z_sorted_block = x_block
+    else:
+        ptr_sorted_x_data_row = sorted_x_ptr + pid_row * sorted_x_stride_row
+        z_sorted_block = tl.load(
+            ptr_sorted_x_data_row + offs,
+            mask=mask,
+            other=-float("inf"),
+            cache_modifier=".cg",
+        ).to(tl.float32)
+
+        # sparsemax is shift-invariant: subtract the row max so that a large common offset does not
+        # absorb the "- 1" in the threshold (rows whose max is not finite are left unshifted)
+        z_max = tl.load(ptr_sorted_x_data_row).to(tl.float32)
+        z_max = tl.where(tl.abs(z_max) < float("inf"), z_max, 0.0)
+        z_sorted_block = z_sorted_block - z_max
+
+        z_valid = tl.where(mask, z_sorted_block, 0.0)
+        cssv = tl.cumsum(z_valid, 0)
+
+        r = (offs + 1).to(tl.float32)
+        t_vec = (cssv - 1.0) / r
+
+        support = (z_sorted_block > t_vec) & mask
+
+    k = tl.maximum(tl.sum(tl.where(support, 1.0, 0.0), 0), 1.0)
+    s = tl.sum(tl.where(support, z_sorted_block, 0.0), 0)
+
+    tau = (s - 1.0) / k
+
+    if sorted_x_ptr is None:
+        y = tl.where(support, x_block - tau, 0.0)
+    else:
+        y = tl.maximum((x_block - z_max) - tau, 0.0)
 
     tl.store(
         ptr_output_row + offs,
@@ -74,41 +81,7 @@ def _sparsemax_forward_kernel(
     )
 
 
-@triton.jit
-def _sparsemax_backward_kernel(
-    o_ptr, go_ptr, gi_ptr, stride, n_cols, BLOCK_SIZE: tl.constexpr, num_warps: tl.constexpr
-):
-    row = tl.program_id(0).to(tl.int64)
-    o_row = o_ptr + row * stride
-    go_row = go_ptr + row * stride
-    gi_row = gi_ptr + row * stride
-
-    offs = tl.arange(0, BLOCK_SIZE)
-
-    supp_cnt = tl.zeros((), tl.float32)
-    go_sum = tl.zeros((), tl.float32)
-
-    for i in tl.range(0, tl.cdiv(n_cols, BLOCK_SIZE)):
-        offs_iter = i * BLOCK_SIZE + offs
-        mask_iter = offs_iter < n_cols
-        o_val = tl.load(o_row + offs_iter, mask=mask_iter, other=0.0, cache_modifier=".ca").to(tl.float32)
-        go_val = tl.load(go_row + offs_iter, mask=mask_iter, other=0.0).to(tl.float32)
-        supp = o_val > 0.0
-        go_sum += tl.sum(tl.where(supp, go_val, 0.0))
-        supp_cnt += tl.sum(supp.to(tl.float32))
-
-    for i in tl.range(0, tl.cdiv(n_cols, BLOCK_SIZE)):
-        offs_iter = i * BLOCK_SIZE + offs
-        mask_iter = offs_iter < n_cols
-        o_val = tl.load(o_row + offs_iter, mask=mask_iter, other=0.0, cache_modifier=".ca").to(tl.float32)
-        go_val = tl.load(go_row + offs_iter, mask=mask_iter, other=0.0).to(tl.float32)
-        supp = o_val > 0.0
-        gi_val = tl.where(
-            supp,
-            go_val - go_sum / tl.maximum(supp_cnt, 1e-6),
-            0.0,
-        )
-        tl.store(gi_row + offs_iter, gi_val.to(gi_row.dtype.element_ty), mask=mask_iter, cache_modifier=".wb")
+_sparsemax_vjp = vtc.autodiff(_sparsemax_forward_kernel, fast_math=True, zeroed_grad_args=("x_ptr",))
 
 
 def _sparsemax_forward(x: torch.Tensor, dim: int) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -150,13 +123,14 @@ def _sparsemax_backward(
     go_flat = grad_sw.view(n_rows, n_cols)
 
     BLOCK_SIZE, num_warps = calculate_settings(n_cols)
-    dx_flat = torch.empty_like(go_flat)
-    grid = (n_rows,)
-    _sparsemax_backward_kernel[grid](
-        out_flat,
-        go_flat,
-        dx_flat,
+    dx_flat = torch.zeros_like(out_flat)
+    _sparsemax_vjp[(n_rows,)](
+        vtc.Duplicated(out_flat, dx_flat),
         out_flat.stride(0),
+        None,
+        0,
+        vtc.DuplicatedNoNeed.from_seed(go_flat),
+        go_flat.stride(0),
         n_cols,
         BLOCK_SIZE=BLOCK_SIZE,
         num_warps=num_warps,

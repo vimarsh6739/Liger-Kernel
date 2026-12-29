@@ -4,7 +4,7 @@ import torch
 from test.utils import assert_verbose_allclose
 from test.utils import set_seed
 
-from liger_kernel.ops.sparsemax import _sparsemax_backward_kernel
+from liger_kernel.ops.sparsemax import _sparsemax_backward
 from liger_kernel.ops.sparsemax import _sparsemax_forward_kernel
 from liger_kernel.ops.utils import calculate_settings
 from liger_kernel.transformers.functional import liger_sparsemax
@@ -185,16 +185,7 @@ def test_sparsemax_large_row_offset():
 
     grad_out = torch.zeros_like(out)
     grad_out[-1] = torch.randn(n_cols, dtype=torch.bfloat16, device="cuda")
-    grad_in = torch.empty_like(out)
-    _sparsemax_backward_kernel[(n_rows,)](
-        out,
-        grad_out,
-        grad_in,
-        out.stride(0),
-        n_cols,
-        BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=num_warps,
-    )
+    grad_in = _sparsemax_backward(grad_out, out, -1)
 
     out_ref.backward(grad_out[-1].float())
     assert_verbose_allclose(grad_in[-1].float(), x_ref.grad, atol=5e-2, rtol=5e-2)
