@@ -137,9 +137,13 @@ def liger_cross_entropy_kernel(
     d = 0.0  # d is the sum. use the notation from the paper
     d_others = 0.0  # d without the target term, which keeps the loss and dx_y exact once softmax(x_y) rounds to 1
     argmax_idx = 0  # Track the index of the maximum value for token accuracy / predicted tokens computation
-    ori_X_y = tl.load(X_ptr + y).cast(tl.float32)  # we need to store the original value of X_y for the loss calculation
-    if HAS_SOFTCAPPING:
-        ori_X_y = softcap * tanh(ori_X_y / softcap)
+    # A one-tile row already contains the target. Select it from that
+    # load so its gradient shares the unique store for the rest of the row.
+    ori_X_y = 0.0
+    if n_cols > BLOCK_SIZE:
+        ori_X_y = tl.load(X_ptr + y).to(tl.float32)
+        if HAS_SOFTCAPPING:
+            ori_X_y = softcap * tanh(ori_X_y / softcap)
 
     # Label smoothing is a general case of normal cross entropy
     # See the full derivation at https://github.com/linkedin/Liger-Kernel/pull/198#issue-2503665310
@@ -157,6 +161,8 @@ def liger_cross_entropy_kernel(
         if HAS_SOFTCAPPING:
             X_block = softcap * tanh(X_block / softcap)
             X_block = tl.where(X_offsets < n_cols, X_block, float("-inf"))
+        if n_cols <= BLOCK_SIZE:
+            ori_X_y = tl.sum(tl.where(X_offsets == y, X_block, 0.0))
         if shift_ptr is None:
             block_max = tl.max(X_block)
         else:
@@ -192,13 +198,18 @@ def liger_cross_entropy_kernel(
         m_new = tl.maximum(m, block_max)
         scale = tl.exp2((m - m_new) * LOG2_E)
         exp_block = tl.exp2((X_block - m_new) * LOG2_E)
-        d = d * scale + tl.sum(exp_block)
+        if n_cols > BLOCK_SIZE:
+            d = d * scale + tl.sum(exp_block)
         d_others = d_others * scale + tl.sum(tl.where(X_offsets != y, exp_block, 0.0))
         m = m_new
 
     # log (sum(e^(X_i))) = log (sum(e ^ (max(X) * e ^ (X_i - max(X)))))
     #                    = log (e^(max(X)) * sum(e ^ (X_i - max(X))))
     #                    = max(X) + log (sum(e ^ (X_i - max(X)))) = m + log d
+    # Reconstruct the full normalizer with one scalar exponential
+    # instead of reducing every vocabulary entry a second time.
+    if n_cols <= BLOCK_SIZE:
+        d = d_others + tl.exp2((ori_X_y - m) * LOG2_E)
     lse = m + tl.log(d)
 
     # 4. Calculate the loss
