@@ -1,6 +1,7 @@
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 
 def _cast_and_contiguous(q, k, freqs_complex):
@@ -28,7 +29,6 @@ def _llama4_rope_kernel(
     freqs_row_stride,
     seq_len,
     batch_size,
-    imag_sign,
     head_dim_half: tl.constexpr,
     n_q_heads: tl.constexpr,
     n_k_heads: tl.constexpr,
@@ -65,7 +65,6 @@ def _llama4_rope_kernel(
         # Load the block
         freqs_complex = tl.load(freqs_complex_ptr + freq_base + freq_offsets, mask=mask_d[:, None], other=0.0)
         freqs_real, freqs_imag = tl.split(freqs_complex)
-        freqs_imag = freqs_imag * imag_sign
 
         # Process one query head per program in pid_h
         if pid_h < n_q_heads:
@@ -93,6 +92,9 @@ def _llama4_rope_kernel(
             tl.store(k_head_ptr + d_indices * 2 + 1, new_k_imag, mask=mask_d)
 
 
+_llama4_rope_vjp = vtc.autodiff(_llama4_rope_kernel, fast_math=True)
+
+
 def _select_kernel_meta(head_dim_half: int):
     # Heuristic tuning for block size and num_warps
     if head_dim_half >= 256:
@@ -106,7 +108,7 @@ def _select_kernel_meta(head_dim_half: int):
     return 16, 2
 
 
-def llama4_rope_forward(q, k, freqs_cis, BLOCK_SIZE: int = None, imag_sign: float = 1.0):
+def llama4_rope_forward(q, k, freqs_cis, BLOCK_SIZE: int = None, *, backward=False):
     # Save original dtype for casting back
     original_dtype = q.dtype
 
@@ -133,11 +135,17 @@ def llama4_rope_forward(q, k, freqs_cis, BLOCK_SIZE: int = None, imag_sign: floa
     n_heads_max = max(n_q_heads, n_k_heads)
     grid = (batch_size * seq_len, n_heads_max)
 
-    # Launch kernel
-    _llama4_rope_kernel[grid](
-        q,
-        k,
-        freqs_cis,
+    if backward:
+        # The in-place rotation is linear in Q and K. Its VJP at zero
+        # acts on private copies of both incoming cotangents.
+        q, k = q.clone(), k.clone()
+        launch = _llama4_rope_vjp
+        args = (vtc.Duplicated(torch.zeros_like(q), q), vtc.Duplicated(torch.zeros_like(k), k), vtc.Const(freqs_cis))
+    else:
+        launch = _llama4_rope_kernel
+        args = (q, k, freqs_cis)
+    launch[grid](
+        *args,
         q.stride(1),
         k.stride(1),
         q.stride(2),
@@ -145,7 +153,6 @@ def llama4_rope_forward(q, k, freqs_cis, BLOCK_SIZE: int = None, imag_sign: floa
         freqs_cis.stride(0),
         seq_len,
         batch_size,
-        imag_sign,
         head_dim_half,
         n_q_heads,
         n_k_heads,
@@ -166,7 +173,7 @@ def llama4_rope_forward(q, k, freqs_cis, BLOCK_SIZE: int = None, imag_sign: floa
 class LigerLlama4RopeFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, freqs_cis, BLOCK_SIZE: int = None):
-        q_out, k_out = llama4_rope_forward(q, k, freqs_cis, BLOCK_SIZE, imag_sign=1.0)
+        q_out, k_out = llama4_rope_forward(q, k, freqs_cis, BLOCK_SIZE)
         ctx.save_for_backward(freqs_cis.detach() if isinstance(freqs_cis, torch.Tensor) else freqs_cis)
         ctx.BLOCK_SIZE = BLOCK_SIZE
         return q_out, k_out
@@ -175,6 +182,5 @@ class LigerLlama4RopeFunction(torch.autograd.Function):
     def backward(ctx, dq, dk):
         (freqs_cis,) = ctx.saved_tensors
         BLOCK_SIZE = getattr(ctx, "BLOCK_SIZE", None)
-        # Use imag_sign=-1.0 for conjugate without materializing a new tensor
-        dq_out, dk_out = llama4_rope_forward(dq, dk, freqs_cis, BLOCK_SIZE, imag_sign=-1.0)
-        return dq_out, dk_out, None
+        dq_out, dk_out = llama4_rope_forward(dq, dk, freqs_cis, BLOCK_SIZE, backward=True)
+        return dq_out, dk_out, None, None
