@@ -23,6 +23,7 @@ import vtc
 
 from liger_kernel.ops.utils import device_context
 from liger_kernel.ops.utils import ensure_contiguous
+from liger_kernel.ops.utils import saved_target_nll
 from liger_kernel.ops.utils import target_nll
 
 # Vocabularies are streamed in tiles, so this bounds the tile rather than the
@@ -53,14 +54,16 @@ def _fused_ce_tvd_forward_kernel(
     tvd_ptr,
     student_lse_ptr,
     teacher_lse_ptr,
+    sigma_ptr,
     n_cols: tl.constexpr,
     ignore_index: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-    RECENTER: tl.constexpr = False,
+    SAVED_CE=None,
 ):
-    """One program per token row.
+    """Compute CE and TVD for one token.
 
-    Write the losses and the row log-sum-exps for reverse.
+    Save both log-sum-exps and the student moment
+    ``sigma = sum_v p_v * sign(p_v - q_v)`` alongside the losses.
     """
     pid = tl.program_id(0).to(tl.int64)
     student_ptr += pid * student_stride
@@ -68,64 +71,90 @@ def _fused_ce_tvd_forward_kernel(
 
     target = tl.load(target_ptr + pid)
     if target == ignore_index:
+        if SAVED_CE is not None:
+            return
         tl.store(ce_ptr + pid, 0.0)
         tl.store(tvd_ptr + pid, 0.0)
-        # Sentinel log-sum-exps are never consumed: backward returns early on
-        # the same predicate.
-        if not RECENTER:
-            tl.store(student_lse_ptr + pid, 0.0)
-            tl.store(teacher_lse_ptr + pid, 0.0)
+        tl.store(student_lse_ptr + pid, 0.0)
+        tl.store(teacher_lse_ptr + pid, 0.0)
+        tl.store(sigma_ptr + pid, 0.0)
+        return
+
+    if SAVED_CE is not None:
+        # Use the forward LSEs as fixed shifts. Keep the normalization
+        # of the student active even though its value is one. Writing
+        # |p - q| as sign(p - q) * (p - q) exposes the saved student
+        # moment and gives the same zero subgradient at ties.
+        ce = tl.load(SAVED_CE + pid)
+        student_lse = tl.load(student_lse_ptr + pid)
+        teacher_lse = tl.load(teacher_lse_ptr + pid)
+        target_logit = 0.0
+        tail = 0.0
+        mass = 0.0
+        sigma = 0.0
+        teacher_moment = 0.0
+        for i in range(0, n_cols, BLOCK_SIZE):
+            offsets = i + tl.arange(0, BLOCK_SIZE)
+            mask = offsets < n_cols
+            student = tl.load(student_ptr + offsets, mask=mask, other=-float("inf")).to(tl.float32)
+            teacher = tl.load(teacher_ptr + offsets, mask=mask, other=-float("inf")).to(tl.float32)
+            p = tl.exp(student - student_lse)
+            q = tl.exp(teacher - teacher_lse)
+            sign = tl.where(p > q, 1.0, tl.where(p < q, -1.0, 0.0))
+            target_logit += tl.sum(tl.where(offsets == target, student, 0.0))
+            tail += tl.sum(tl.where(offsets != target, p, 0.0))
+            mass += tl.sum(p)
+            sigma += tl.sum(p * sign)
+            teacher_moment += tl.sum(sign * q)
+
+        sigma = vtc.saved_value(sigma, tl.load(sigma_ptr + pid))
+        mass = vtc.saved_value(mass, tl.full((), 1.0, tl.float32))
+        tvd = 0.5 * (sigma / mass - teacher_moment)
+        ce_loss = saved_target_nll(target_logit, tail, ce)
+        tl.store(ce_ptr + pid, ce_loss)
+        tl.store(tvd_ptr + pid, tvd)
         return
 
     base_offsets = tl.arange(0, BLOCK_SIZE)
 
-    # For reverse, use the existing LSEs as fixed shifts. The student
-    # still needs an active denominator, even though its mass is one
-    # in exact arithmetic. The teacher is constant.
-    student_shift = tl.load(student_lse_ptr + pid) if RECENTER else -float("inf")
-    teacher_shift = tl.load(teacher_lse_ptr + pid) if RECENTER else -float("inf")
-    student_sumexp_others = 0.0
+    # Pass 1: online max / sum-exp for both rows at once.
+    student_max = -float("inf")
     student_sumexp = 0.0
+    # Without the target term, so the CE survives once p_target rounds to 1.
+    student_sumexp_others = 0.0
+    teacher_max = -float("inf")
     teacher_sumexp = 0.0
-    student_at_target = 0.0
+
     for i in range(0, n_cols, BLOCK_SIZE):
         offsets = i + base_offsets
         mask = offsets < n_cols
+
         student = tl.load(student_ptr + offsets, mask=mask, other=-float("inf")).to(tl.float32)
-        if RECENTER:
-            # Extract the selected value out of this same load so AD
-            # can fold its contribution into a full-row gradient store.
-            student_at_target += tl.sum(tl.where(offsets == target, student, 0.0), axis=0)
-            new_shift = student_shift
-            scale = 1.0
-        else:
-            teacher = tl.load(teacher_ptr + offsets, mask=mask, other=-float("inf")).to(tl.float32)
-            new_teacher_shift = tl.maximum(teacher_shift, tl.max(teacher, axis=0))
-            teacher_sumexp = teacher_sumexp * tl.exp(teacher_shift - new_teacher_shift) + tl.sum(
-                tl.exp(teacher - new_teacher_shift), axis=0
-            )
-            teacher_shift = new_teacher_shift
-            new_shift = tl.maximum(student_shift, tl.max(student, axis=0))
-            scale = tl.exp(student_shift - new_shift)
-        mass = tl.exp(student - new_shift)
-        if not RECENTER:
-            student_sumexp = student_sumexp * scale + tl.sum(mass, axis=0)
-        # Keep the CE accurate when the target probability rounds to one.
-        student_sumexp_others = student_sumexp_others * scale + tl.sum(tl.where(offsets != target, mass, 0.0), axis=0)
-        student_shift = new_shift
+        teacher = tl.load(teacher_ptr + offsets, mask=mask, other=-float("inf")).to(tl.float32)
 
-    if RECENTER:
-        student_lse = student_shift
-        teacher_lse = teacher_shift
-        normalizer = student_sumexp_others + tl.exp(student_at_target - student_shift)
-    else:
-        student_at_target = tl.load(student_ptr + target).to(tl.float32)
-        student_lse = student_shift + tl.log(student_sumexp)
-        teacher_lse = teacher_shift + tl.log(teacher_sumexp)
-        normalizer = 1.0
+        student_block_max = tl.max(student, axis=0)
+        new_student_max = tl.maximum(student_max, student_block_max)
+        student_scale = tl.exp(student_max - new_student_max)
+        student_exp = tl.exp(student - new_student_max)
+        student_sumexp = student_sumexp * student_scale + tl.sum(student_exp, axis=0)
+        student_sumexp_others = student_sumexp_others * student_scale + tl.sum(
+            tl.where(offsets != target, student_exp, 0.0), axis=0
+        )
+        student_max = new_student_max
 
-    # Pass 2 computes total variation.
+        teacher_block_max = tl.max(teacher, axis=0)
+        new_teacher_max = tl.maximum(teacher_max, teacher_block_max)
+        teacher_sumexp = teacher_sumexp * tl.exp(teacher_max - new_teacher_max) + tl.sum(
+            tl.exp(teacher - new_teacher_max), axis=0
+        )
+        teacher_max = new_teacher_max
+
+    student_lse = student_max + tl.log(student_sumexp)
+    teacher_lse = teacher_max + tl.log(teacher_sumexp)
+
+    # Pass 2: total variation and the Jacobian correction scalar.
     abs_diff_sum = 0.0
+    sigma = 0.0
     for i in range(0, n_cols, BLOCK_SIZE):
         offsets = i + base_offsets
         mask = offsets < n_cols
@@ -135,19 +164,24 @@ def _fused_ce_tvd_forward_kernel(
 
         # Masked lanes carry -inf, so both probabilities vanish and contribute
         # nothing to either accumulator.
-        student_mass = tl.exp(student - student_lse)
+        p = tl.exp(student - student_lse)
         q = tl.exp(teacher - teacher_lse)
-        diff = student_mass / normalizer - q
-        # Compare the actual forward probabilities. Renormalizing may
-        # otherwise break exact ties, which use the zero subgradient.
-        distance = tl.where(student_mass > q, diff, tl.where(student_mass < q, -diff, 0.0))
-        abs_diff_sum += tl.sum(distance, axis=0)
 
-    tl.store(ce_ptr + pid, target_nll(student_at_target, student_shift, student_sumexp_others))
+        diff = p - q
+        # sign() with a zero subgradient at ties, matching torch.abs backward so
+        # the eager reference and this kernel agree exactly.
+        sign = tl.where(diff > 0, 1.0, tl.where(diff < 0, -1.0, 0.0))
+
+        abs_diff_sum += tl.sum(tl.abs(diff), axis=0)
+        sigma += tl.sum(p * sign, axis=0)
+
+    student_at_target = tl.load(student_ptr + target).to(tl.float32)
+
+    tl.store(ce_ptr + pid, target_nll(student_at_target, student_max, student_sumexp_others))
     tl.store(tvd_ptr + pid, 0.5 * abs_diff_sum)
-    if not RECENTER:
-        tl.store(student_lse_ptr + pid, student_lse)
-        tl.store(teacher_lse_ptr + pid, teacher_lse)
+    tl.store(student_lse_ptr + pid, student_lse)
+    tl.store(teacher_lse_ptr + pid, teacher_lse)
+    tl.store(sigma_ptr + pid, sigma)
 
 
 _fused_ce_tvd_vjp = vtc.autodiff(
@@ -172,6 +206,7 @@ def fused_ce_tvd_forward(
     tvd = torch.empty(BT, device=student_logits.device, dtype=torch.float32)
     student_lse = torch.empty(BT, device=student_logits.device, dtype=torch.float32)
     teacher_lse = torch.empty(BT, device=student_logits.device, dtype=torch.float32)
+    sigma = torch.empty(BT, device=student_logits.device, dtype=torch.float32)
 
     with device_context(student_logits.device):
         _fused_ce_tvd_forward_kernel[(BT,)](
@@ -184,13 +219,14 @@ def fused_ce_tvd_forward(
             tvd,
             student_lse,
             teacher_lse,
+            sigma,
             V,
             ignore_index=ignore_index,
             BLOCK_SIZE=BLOCK_SIZE,
             num_warps=num_warps,
         )
 
-    return ce, tvd, student_lse, teacher_lse
+    return ce, tvd, student_lse, teacher_lse, sigma
 
 
 def fused_ce_tvd_backward(
@@ -199,8 +235,10 @@ def fused_ce_tvd_backward(
     student_logits: torch.Tensor,
     teacher_logits: torch.Tensor,
     target: torch.Tensor,
+    ce: torch.Tensor,
     student_lse: torch.Tensor,
     teacher_lse: torch.Tensor,
+    sigma: torch.Tensor,
     ignore_index: int,
 ) -> torch.Tensor:
     BT, V = student_logits.shape
@@ -220,11 +258,12 @@ def fused_ce_tvd_backward(
             vtc.DuplicatedNoNeed.from_seed(grad_tvd),
             vtc.Const(student_lse),
             vtc.Const(teacher_lse),
+            vtc.Const(sigma),
             V,
             ignore_index=ignore_index,
             BLOCK_SIZE=BLOCK_SIZE,
             num_warps=num_warps,
-            RECENTER=True,
+            SAVED_CE=vtc.Const(ce),
         )
 
     return grad_student
@@ -265,11 +304,13 @@ class LigerFusedCETVDFunction(torch.autograd.Function):
         if target.shape != (student_logits.shape[0],):
             raise ValueError(f"target must have shape ({student_logits.shape[0]},). Got {tuple(target.shape)}.")
 
-        ce, tvd, student_lse, teacher_lse = fused_ce_tvd_forward(student_logits, teacher_logits, target, ignore_index)
+        ce, tvd, student_lse, teacher_lse, sigma = fused_ce_tvd_forward(
+            student_logits, teacher_logits, target, ignore_index
+        )
 
         # Only O(BT) state is retained; the distributions are rebuilt in the
         # backward pass from logits the caller already keeps alive.
-        ctx.save_for_backward(student_logits, teacher_logits, target, student_lse, teacher_lse)
+        ctx.save_for_backward(student_logits, teacher_logits, target, ce, student_lse, teacher_lse, sigma)
         ctx.ignore_index = ignore_index
 
         return ce, tvd
@@ -281,7 +322,7 @@ class LigerFusedCETVDFunction(torch.autograd.Function):
         grad_ce: torch.Tensor,
         grad_tvd: torch.Tensor,
     ) -> Tuple[Optional[torch.Tensor], None, None, None]:
-        student_logits, teacher_logits, target, student_lse, teacher_lse = ctx.saved_tensors
+        student_logits, teacher_logits, target, ce, student_lse, teacher_lse, sigma = ctx.saved_tensors
 
         grad_student = fused_ce_tvd_backward(
             grad_ce,
@@ -289,8 +330,10 @@ class LigerFusedCETVDFunction(torch.autograd.Function):
             student_logits,
             teacher_logits,
             target,
+            ce,
             student_lse,
             teacher_lse,
+            sigma,
             ctx.ignore_index,
         )
 
