@@ -31,7 +31,6 @@ from liger_kernel.ops.utils import calculate_settings
 from liger_kernel.ops.utils import device_context
 from liger_kernel.ops.utils import ensure_contiguous
 from liger_kernel.ops.utils import set_large_grf_mode
-from liger_kernel.ops.utils import torch_to_triton_dtype
 
 # Some torch builds don't eagerly import the ``torch.distributed.tensor`` submodule,
 # so ``torch.distributed.tensor.DTensor`` can raise
@@ -66,7 +65,7 @@ def _rms_norm_forward_kernel(
     casting_mode: tl.constexpr,  # constexpr so the `if` blocks can be optimized out
     elementwise_affine: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-    WEIGHT_DTYPE: tl.constexpr = None,
+    ROWS_PER_PROGRAM: tl.constexpr = 1,
 ):
     """
     y_i = (x_i / (RMS)) * (offset + wi), RMS = sqrt(sum(x_i^2) / N)
@@ -77,70 +76,53 @@ def _rms_norm_forward_kernel(
     3. https://arxiv.org/pdf/1910.07467
     """
 
-    row_idx = tl.program_id(0).to(tl.int64)
+    first = tl.program_id(0).to(tl.int64) * ROWS_PER_PROGRAM
     col_offsets = tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < n_cols
-
-    y_base = Y_ptr + row_idx * Y_row_stride
-    x_base = X_ptr + row_idx * X_row_stride
-    rstd_base = RSTD_ptr + row_idx * RSTD_row_stride
-
-    X_row = tl.load(x_base + col_offsets, mask=mask, other=0)
-    X_row_dtype = X_row.dtype
-    if elementwise_affine:
-        W_row = tl.load(W_ptr + col_offsets, mask=mask, other=0)
-
-    # On Llama, only rstd is computed on fp32
-    if casting_mode == _CASTING_MODE_LLAMA:
-        X_row = X_row.to(tl.float32)
-
-    # Gemma computes everything on fp32, and then casts back the output to the original dtype
-    if casting_mode == _CASTING_MODE_GEMMA:
-        if elementwise_affine:
-            W_row = W_row.to(tl.float32)
-        X_row = X_row.to(tl.float32)
+    X_row_dtype = X_ptr.dtype.element_ty
 
     if casting_mode == _CASTING_MODE_NONE:
         eps = tl.cast(eps, X_row_dtype)
         offset = tl.cast(offset, X_row_dtype)
     else:
-        # Scalar kernel params are specialized to fp32 by eager Triton but to
-        # fp64 by Inductor when this kernel is launched from inside
-        # torch.compile. An fp64 scalar silently promotes mean_square, rsqrt
-        # and the weight multiply to float64, roughly halving throughput.
-        # Pinning to fp32 is a no-op in eager and keeps both paths identical.
+        # Pin scalar params to fp32. Inductor can specialize them to
+        # fp64, which would also promote the reduction and the product.
         eps = tl.cast(eps, tl.float32)
         offset = tl.cast(offset, tl.float32)
 
-    mean_square = tl.sum(X_row * X_row, axis=0) / n_cols
-    rstd = rsqrt(mean_square + eps)
-
-    # We can save time by caching rms with minimal memory overhead
-    # because rms is much smaller compared to X_row, as rms is for each row.
-    # However, on the computation side, it can save 4 operations (*, sum, /, sqrt).
-    tl.store(rstd_base, rstd)
-
-    X_row = X_row * rstd
-
-    # On Llama, the multiplication with the weight is done on the original dtype
-    if casting_mode == _CASTING_MODE_LLAMA:
-        X_row = X_row.to(X_row_dtype)
-
+    # A shared load lets AD accumulate the weight gradient in the loop.
     if elementwise_affine:
+        W_row = tl.load(W_ptr + col_offsets, mask=mask, other=0)
+        if casting_mode == _CASTING_MODE_GEMMA:
+            W_row = W_row.to(tl.float32)
         weight = offset + W_row
-        if WEIGHT_DTYPE is not None and casting_mode == _CASTING_MODE_LLAMA:
-            # The FP32 shadow must not promote the Llama multiply in reverse.
-            weight = weight.to(WEIGHT_DTYPE)
-        Y_row = X_row * weight
-    else:
-        Y_row = X_row
 
-    if casting_mode == _CASTING_MODE_GEMMA:
-        Y_row = Y_row.to(X_row_dtype)
+    for i in range(ROWS_PER_PROGRAM):
+        row_idx = first + i
+        y_base = Y_ptr + row_idx * Y_row_stride
+        x_base = X_ptr + row_idx * X_row_stride
+        rstd_base = RSTD_ptr + row_idx * RSTD_row_stride
+        X_row = tl.load(x_base + col_offsets, mask=mask, other=0)
+        if casting_mode != _CASTING_MODE_NONE:
+            X_row = X_row.to(tl.float32)
+        mean_square = tl.sum(X_row * X_row, axis=0) / n_cols
+        rstd = rsqrt(mean_square + eps)
+        if ROWS_PER_PROGRAM > 1:
+            rstd = vtc.saved_value(rstd, tl.load(rstd_base))
+        else:
+            tl.store(rstd_base, rstd)
 
-    tl.store(y_base + col_offsets, Y_row, mask=mask)
+        X_row = X_row * rstd
+        # Llama casts before the weight multiply, Gemma after it.
+        if casting_mode == _CASTING_MODE_LLAMA:
+            X_row = X_row.to(X_row_dtype)
+        Y_row = X_row * weight if elementwise_affine else X_row
+        if casting_mode == _CASTING_MODE_GEMMA:
+            Y_row = Y_row.to(X_row_dtype)
+        tl.store(y_base + col_offsets, Y_row, mask=mask)
 
 
+_stream_rms_norm_vjp = vtc.autodiff(_rms_norm_forward_kernel, fast_math=True, zeroed_grad_args=("X_ptr",))
 _rms_norm_vjp = vtc.autodiff(
     _rms_norm_forward_kernel, fast_math=True, zeroed_grad_args=("X_ptr",), saved_output_args=("RSTD_ptr",)
 )
@@ -164,7 +146,6 @@ def _block_rms_norm_forward_kernel(
     elementwise_affine: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     BLOCK_ROW: tl.constexpr,
-    WEIGHT_DTYPE: tl.constexpr = None,
     WEIGHT_GROUPS: tl.constexpr = 1,
 ):
     """
@@ -226,9 +207,6 @@ def _block_rms_norm_forward_kernel(
 
     if elementwise_affine:
         weight = offset + W_row
-        if WEIGHT_DTYPE is not None and casting_mode == _CASTING_MODE_LLAMA:
-            # The FP32 shadow must not promote the Llama multiply in reverse.
-            weight = weight.to(WEIGHT_DTYPE)
         Y_row = X_row * weight[None, :]
     else:
         Y_row = X_row
@@ -303,8 +281,8 @@ def rms_norm_forward(X, W, eps, offset, casting_mode, row_mode):
                 offset,
                 casting_mode,
                 elementwise_affine=elementwise_affine,
+                ROWS_PER_PROGRAM=1,
                 BLOCK_SIZE=BLOCK_SIZE,
-                WEIGHT_DTYPE=None,
                 num_warps=num_warps,
                 **kernel_args,  # XPU-specific optimization
             )
@@ -327,7 +305,6 @@ def rms_norm_forward(X, W, eps, offset, casting_mode, row_mode):
                 casting_mode,
                 elementwise_affine=elementwise_affine,
                 BLOCK_SIZE=BLOCK_SIZE,
-                WEIGHT_DTYPE=None,
                 num_warps=num_warps,
                 **kernel_args,  # XPU-specific optimization
             )
@@ -338,11 +315,19 @@ def rms_norm_backward(dY, X, W, RSTD, eps, offset, casting_mode, BLOCK_SIZE, num
     n_rows, n_cols = X.shape
     dy = dY.view(n_rows, n_cols)
     dx = torch.zeros_like(X)
-    weight = W.float() if needs_dw else W
-    # The weight is shared across all rows. For wide reductions combine
-    # rows locally first, then distribute the remaining atomic updates over
-    # a few copies of the weight. Sum the partial gradients in FP32.
-    grouped = needs_dw and not row_mode and n_rows >= 512 and 256 < BLOCK_SIZE <= 4096
+    weight = W
+    # For complete rows, reduce across a loop without replicating W.
+    # Keep the grouped tile path for tail rows and nonstandard casts.
+    shared = needs_dw and not row_mode and n_rows >= 512 and 256 < BLOCK_SIZE <= 4096
+    stream = (
+        shared
+        and n_rows >= 1024
+        and n_rows % 8 == 0
+        and n_cols == BLOCK_SIZE
+        and BLOCK_SIZE >= 2048
+        and casting_mode != _CASTING_MODE_NONE.value
+    )
+    grouped = shared and not stream
     if grouped:
         groups = 8
         weight = weight.repeat(groups, 1)
@@ -352,8 +337,12 @@ def rms_norm_backward(dY, X, W, RSTD, eps, offset, casting_mode, BLOCK_SIZE, num
         block_row = 16
     else:
         block_row = 1
-    dw = torch.zeros_like(weight) if needs_dw else None
-    if block_row == 1:
+    dw = torch.zeros_like(weight, dtype=torch.float32) if needs_dw else None
+    if stream:
+        vjp, grid = _stream_rms_norm_vjp, (n_rows // 8,)
+        options = {"ROWS_PER_PROGRAM": 8, "num_stages": 1}
+        num_warps = 8
+    elif block_row == 1:
         vjp, grid = _rms_norm_vjp, (n_rows,)
         options = {}
     else:
@@ -376,7 +365,6 @@ def rms_norm_backward(dY, X, W, RSTD, eps, offset, casting_mode, BLOCK_SIZE, num
             offset=offset,
             casting_mode=casting_mode,
             elementwise_affine=W is not None,
-            WEIGHT_DTYPE=torch_to_triton_dtype[W.dtype] if W is not None else None,
             BLOCK_SIZE=BLOCK_SIZE,
             num_warps=num_warps,
             **options,

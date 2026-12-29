@@ -413,3 +413,20 @@ def test_grouped_rms_norm_weight_gradient():
     expected = torch.autograd.grad(ref, (ref_x, ref_w), seed.double())
     for got, want in zip(actual, expected):
         torch.testing.assert_close(got, want.float(), rtol=1e-5, atol=2e-5)
+
+
+@pytest.mark.parametrize("mode,offset", [("llama", 0.0), ("gemma", 1.0)])
+def test_rms_norm_shared_weight_across_rows(mode, offset):
+    torch.manual_seed(42)
+    x = torch.randn((1024, 2048), device=device, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(x.shape[1], device=device, dtype=x.dtype, requires_grad=True)
+    seed = torch.randn_like(x)
+    y = LigerRMSNormFunction.apply(x, w, 1e-6, offset, mode, False, None)
+    actual = torch.autograd.grad(y, (x, w), seed)
+
+    ref_x = x.detach().double().requires_grad_()
+    ref_w = w.detach().double().requires_grad_()
+    ref = torch.nn.functional.rms_norm(ref_x, (x.shape[1],), ref_w + offset, 1e-6)
+    expected = torch.autograd.grad(ref, (ref_x, ref_w), seed.double())
+    for got, want in zip(actual, expected):
+        assert (got.double() - want).norm() / want.norm() < 0.003
