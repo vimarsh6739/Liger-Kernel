@@ -318,7 +318,6 @@ def _rope_strided_one(
     pad_h: tl.constexpr,
     pad_rd: tl.constexpr,
     pad_tail: tl.constexpr,
-    BACKWARD_PASS: tl.constexpr,
 ):
     h = tl.arange(0, pad_h)[:, None]
     c = tl.arange(0, pad_rd // 2)[None, :]
@@ -327,12 +326,8 @@ def _rope_strided_one(
     dst_1 = out_ptr + out_off + h * hd + c
     x1 = tl.load(src_1, mask=mask, other=0).to(tl.float32)
     x2 = tl.load(src_1 + rd // 2, mask=mask, other=0).to(tl.float32)
-    if BACKWARD_PASS:
-        y1 = x1 * cos_row + x2 * sin_row
-        y2 = x2 * cos_row - x1 * sin_row
-    else:
-        y1 = x1 * cos_row - x2 * sin_row
-        y2 = x2 * cos_row + x1 * sin_row
+    y1 = x1 * cos_row - x2 * sin_row
+    y2 = x2 * cos_row + x1 * sin_row
     out_ty = out_ptr.dtype.element_ty
     tl.store(dst_1, y1.to(out_ty), mask=mask)
     tl.store(dst_1 + rd // 2, y2.to(out_ty), mask=mask)
@@ -369,7 +364,6 @@ def _triton_rope_strided(
     pad_kh: tl.constexpr,
     pad_rd: tl.constexpr,
     pad_tail: tl.constexpr,
-    BACKWARD_PASS: tl.constexpr,
 ):
     # One program per token. Tokens are the first two dims of q/k ([S, B] or [B, S]),
     # read through arbitrary strides (e.g. Q/K views of a fused QKV projection) and
@@ -387,12 +381,15 @@ def _triton_rope_strided(
     sin_row = tl.load(sin_ptr + s * cos_row_stride + c, mask=cmask, other=0).to(tl.float32)[None, :]
     _rope_strided_one(
         q_ptr, q_out_ptr, i0 * q_stride_0 + i1 * q_stride_1, q_stride_h, pid * (n_qh * hd),
-        cos_row, sin_row, n_qh, hd, rd, pad_qh, pad_rd, pad_tail, BACKWARD_PASS,
+        cos_row, sin_row, n_qh, hd, rd, pad_qh, pad_rd, pad_tail,
     )  # fmt: skip
     _rope_strided_one(
         k_ptr, k_out_ptr, i0 * k_stride_0 + i1 * k_stride_1, k_stride_h, pid * (n_kh * hd),
-        cos_row, sin_row, n_kh, hd, rd, pad_kh, pad_rd, pad_tail, BACKWARD_PASS,
+        cos_row, sin_row, n_kh, hd, rd, pad_kh, pad_rd, pad_tail,
     )  # fmt: skip
+
+
+_rope_strided_vjp = vtc.autodiff(_triton_rope_strided, fast_math=True, zeroed_grad_args=("q_ptr", "k_ptr"))
 
 
 def _strided_rows(x):
@@ -425,8 +422,24 @@ def _rope_strided(q, k, cos, sin, rotary_dim, seq_dim, backward):
         return q_out, k_out
     n_qh, n_kh = q.size(2), k.size(2)
     tail = head_dim - rotary_dim
-    _triton_rope_strided[(n_tokens,)](
-        q, k, q_out, k_out, cos, sin, cos.stride(0),
+    if backward:
+        # RoPE is linear in Q and K. Use the seeds as read-only primal
+        # values so we need neither a saved projection nor strided shadows.
+        q, k = q.contiguous(), k.contiguous()
+        args = (
+            vtc.Duplicated(q, q_out.zero_()),
+            vtc.Duplicated(k, k_out.zero_()),
+            vtc.DuplicatedNoNeed.from_seed(q),
+            vtc.DuplicatedNoNeed.from_seed(k),
+            vtc.Const(cos),
+            vtc.Const(sin),
+        )
+        launch = _rope_strided_vjp
+    else:
+        args = (q, k, q_out, k_out, cos, sin)
+        launch = _triton_rope_strided
+    launch[(n_tokens,)](
+        *args, cos.stride(0),
         q.stride(0), q.stride(1), q.stride(2),
         k.stride(0), k.stride(1), k.stride(2),
         q.size(1),
@@ -439,7 +452,6 @@ def _rope_strided(q, k, cos, sin, rotary_dim, seq_dim, backward):
         pad_kh=triton.next_power_of_2(n_kh),
         pad_rd=triton.next_power_of_2(rotary_dim),
         pad_tail=triton.next_power_of_2(max(tail, 1)),
-        BACKWARD_PASS=backward,
         num_warps=4 if n_qh * rotary_dim >= 4096 else 2,
     )  # fmt: skip
     return q_out, k_out
