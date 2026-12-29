@@ -152,7 +152,8 @@ def layer_norm_backward(dY, X, W, B, Mean, RSTD, eps, needs_dw=True, needs_db=Tr
     db = torch.zeros_like(B, dtype=torch.float32) if needs_db else None
     # Reduce contributions locally before accumulating into shared affine
     # gradients. Use whole rows so no padded lane can update a parameter.
-    rows = min(32, max(1, 8192 // block))
+    elements = 16384 if n_rows >= 512 and 1024 < block <= 4096 else 8192
+    rows = min(32, max(1, elements // block))
     while n_rows % rows:
         rows //= 2
     _layer_norm_vjp[(n_rows // rows,)](
