@@ -10,12 +10,10 @@ https://github.com/unslothai/unsloth/blob/fd753fed99ed5f10ef8a9b7139588d9de9ddec
 Modifications made by Yanning Chen, 2024.
 """
 
-import math
-import operator
-
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 # torch.distributed.tensor is a lazy submodule on torch 2.12+; bind it once at
 # import so downstream ``torch.distributed.tensor.DTensor`` attribute access
@@ -27,25 +25,13 @@ try:
 except ImportError:
     pass
 
+from triton.language.math import rsqrt
+
 from liger_kernel.ops.utils import calculate_settings
-from liger_kernel.ops.utils import compare_version
 from liger_kernel.ops.utils import device_context
 from liger_kernel.ops.utils import ensure_contiguous
-from liger_kernel.ops.utils import get_npu_core_count
 from liger_kernel.ops.utils import set_large_grf_mode
 from liger_kernel.ops.utils import torch_to_triton_dtype
-from liger_kernel.utils import is_npu_available
-
-if compare_version("triton", operator.ge, "3.0.0") and not is_npu_available():
-    try:
-        # typical import path with dispatch available
-        from triton.language.extra.libdevice import rsqrt
-    except ModuleNotFoundError:
-        # for working with NGC containers
-        from triton.language.extra.cuda.libdevice import rsqrt
-else:
-    from triton.language.math import rsqrt
-
 
 # Some torch builds don't eagerly import the ``torch.distributed.tensor`` submodule,
 # so ``torch.distributed.tensor.DTensor`` can raise
@@ -80,6 +66,7 @@ def _rms_norm_forward_kernel(
     casting_mode: tl.constexpr,  # constexpr so the `if` blocks can be optimized out
     elementwise_affine: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    WEIGHT_DTYPE: tl.constexpr = None,
 ):
     """
     y_i = (x_i / (RMS)) * (offset + wi), RMS = sqrt(sum(x_i^2) / N)
@@ -140,7 +127,11 @@ def _rms_norm_forward_kernel(
         X_row = X_row.to(X_row_dtype)
 
     if elementwise_affine:
-        Y_row = X_row * (offset + W_row)
+        weight = offset + W_row
+        if WEIGHT_DTYPE is not None and casting_mode == _CASTING_MODE_LLAMA:
+            # The FP32 shadow must not promote the Llama multiply in reverse.
+            weight = weight.to(WEIGHT_DTYPE)
+        Y_row = X_row * weight
     else:
         Y_row = X_row
 
@@ -150,99 +141,9 @@ def _rms_norm_forward_kernel(
     tl.store(y_base + col_offsets, Y_row, mask=mask)
 
 
-@triton.jit
-def _rms_norm_backward_kernel(
-    dY_ptr,
-    dY_row_stride,
-    dX_ptr,
-    dX_row_stride,
-    X_ptr,
-    X_row_stride,
-    X_dtype: tl.constexpr,
-    W_ptr,
-    W_row_stride,
-    RSTD_ptr,
-    RSTD_row_stride,
-    dW_ptr,
-    dW_row_stride,
-    n_rows,
-    n_cols,
-    offset,
-    rows_per_program,
-    casting_mode: tl.constexpr,
-    elementwise_affine: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    COMPUTE_DW: tl.constexpr = True,
-):
-    """
-    dx = (1 / RMS) * [dy * (w + offset - (1 / N) * (1 / RMS^2) * ((dy * (w + offset)) dot x) * x]. * means element-wise multiplication, whileas dot means dot product
-    dw = sum(dy * (x / RMS)). summation over BxT dimension
-    """
-
-    row_block_id = tl.program_id(0).to(tl.int64)
-    row_start = row_block_id * rows_per_program
-    row_end = min((row_block_id + 1) * rows_per_program, n_rows)
-    col_offsets = tl.arange(0, BLOCK_SIZE)
-    mask = col_offsets < n_cols
-
-    if elementwise_affine and COMPUTE_DW:
-        dW_row = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
-
-    if elementwise_affine:
-        W_row = tl.load(W_ptr + col_offsets, mask=mask, other=0.0)
-        # Pin the fp64 scalar Inductor passes to fp32 (see _rms_norm_forward_kernel).
-        W_row = W_row + tl.cast(offset, tl.float32)
-
-    for row_idx in range(row_start, row_end):
-        dy_base = dY_ptr + row_idx * dY_row_stride
-        dx_base = dX_ptr + row_idx * dX_row_stride
-
-        x_base = X_ptr + row_idx * X_row_stride
-        rstd_base = RSTD_ptr + row_idx * RSTD_row_stride
-
-        dY_row = tl.load(dy_base + col_offsets, mask=mask, other=0.0)
-        X_row = tl.load(x_base + col_offsets, mask=mask, other=0.0)
-
-        # Get cached rms
-        rstd_row = tl.load(rstd_base)
-
-        X_row = X_row.to(tl.float32)
-
-        # Different backward graphs for different casting modes
-        if casting_mode == _CASTING_MODE_LLAMA:
-            if elementwise_affine:
-                m = (dY_row * W_row).to(tl.float32)
-            else:
-                m = dY_row.to(tl.float32)
-
-        elif casting_mode == _CASTING_MODE_GEMMA:
-            dY_row = dY_row.to(tl.float32)
-            if elementwise_affine:
-                m = dY_row * W_row
-            else:
-                m = dY_row
-        else:
-            if elementwise_affine:
-                m = dY_row * W_row
-            else:
-                m = dY_row
-
-        dX_row = rstd_row * m
-
-        dX_row += (rstd_row) * (-(1 / n_cols) * rstd_row * rstd_row * tl.sum(m * X_row, axis=0) * X_row)
-
-        if elementwise_affine and COMPUTE_DW:
-            # calculate the gradient of W
-            if casting_mode == _CASTING_MODE_LLAMA:
-                dW_row += dY_row * (X_row * rstd_row).to(X_dtype)
-            else:
-                # here X_row is already in fp32 (see previous if block)
-                dW_row += dY_row * (X_row * rstd_row)
-
-        tl.store(dx_base + col_offsets, dX_row.to(X_dtype), mask=mask)
-
-    if elementwise_affine and COMPUTE_DW:
-        tl.store(dW_ptr + row_block_id * dW_row_stride + col_offsets, dW_row, mask=mask)
+_rms_norm_vjp = vtc.autodiff(
+    _rms_norm_forward_kernel, fast_math=True, zeroed_grad_args=("X_ptr",), saved_output_args=("RSTD_ptr",)
+)
 
 
 @triton.jit
@@ -263,6 +164,7 @@ def _block_rms_norm_forward_kernel(
     elementwise_affine: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     BLOCK_ROW: tl.constexpr,
+    WEIGHT_DTYPE: tl.constexpr = None,
 ):
     """
     y_i = (x_i / (RMS)) * (offset + wi), RMS = sqrt(sum(x_i^2) / N)
@@ -320,7 +222,11 @@ def _block_rms_norm_forward_kernel(
         X_row = X_row.to(X_row_dtype)
 
     if elementwise_affine:
-        Y_row = X_row * (offset + W_row)[None, :]
+        weight = offset + W_row
+        if WEIGHT_DTYPE is not None and casting_mode == _CASTING_MODE_LLAMA:
+            # The FP32 shadow must not promote the Llama multiply in reverse.
+            weight = weight.to(WEIGHT_DTYPE)
+        Y_row = X_row * weight[None, :]
     else:
         Y_row = X_row
 
@@ -334,109 +240,9 @@ def _block_rms_norm_forward_kernel(
     )
 
 
-@triton.jit
-def _block_rms_norm_backward_kernel(
-    dY_ptr,
-    dY_row_stride,
-    dX_ptr,
-    dX_row_stride,
-    X_ptr,
-    X_row_stride,
-    X_dtype: tl.constexpr,
-    W_ptr,
-    W_row_stride,
-    RSTD_ptr,
-    RSTD_row_stride,
-    dW_ptr,
-    dW_row_stride,
-    n_rows,
-    n_cols,
-    offset,
-    casting_mode: tl.constexpr,
-    elementwise_affine: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    BLOCK_ROW: tl.constexpr,
-    COMPUTE_DW: tl.constexpr = True,
-):
-    """
-    dx = (1 / RMS) * [dy * (w + offset - (1 / N) * (1 / RMS^2) * ((dy * (w + offset)) dot x) * x]. * means element-wise multiplication, whileas dot means dot product
-    dw = sum(dy * (x / RMS)). summation over BxT dimension
-    """
-
-    pid = tl.program_id(0).cast(tl.int64)
-    NUM_SMS = tl.num_programs(0)
-
-    col_offsets = tl.arange(0, BLOCK_SIZE)
-    col_mask = col_offsets < n_cols
-
-    if elementwise_affine and COMPUTE_DW:
-        dW_row = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
-
-    if elementwise_affine:
-        W_row = tl.load(W_ptr + col_offsets, mask=col_mask, other=0.0)
-        # Pin the fp64 scalar Inductor passes to fp32 (see _rms_norm_forward_kernel).
-        W_row = W_row + tl.cast(offset, tl.float32)
-
-    for start in range(pid * BLOCK_ROW, n_rows, NUM_SMS * BLOCK_ROW):
-        row_idx = start + tl.arange(0, BLOCK_ROW)
-        row_mask = row_idx < n_rows
-        dY_row = tl.load(
-            dY_ptr + row_idx[:, None] * dY_row_stride + col_offsets[None, :],
-            mask=row_mask[:, None] & col_mask[None, :],
-            other=0.0,
-        )
-        X_row = tl.load(
-            X_ptr + row_idx[:, None] * X_row_stride + col_offsets[None, :],
-            mask=row_mask[:, None] & col_mask[None, :],
-            other=0.0,
-        )
-
-        # Get cached rms
-        rstd_row = tl.load(RSTD_ptr + row_idx * RSTD_row_stride, row_mask)
-
-        X_row = X_row.to(tl.float32)
-
-        # Different bacward graphs for different casting modes
-        if casting_mode == _CASTING_MODE_LLAMA:
-            if elementwise_affine:
-                m = (dY_row * W_row[None, :]).to(tl.float32)
-            else:
-                m = dY_row.to(tl.float32)
-
-        elif casting_mode == _CASTING_MODE_GEMMA:
-            dY_row = dY_row.to(tl.float32)
-            if elementwise_affine:
-                m = dY_row * W_row[None, :]
-            else:
-                m = dY_row
-        else:
-            if elementwise_affine:
-                m = dY_row * W_row[None, :]
-            else:
-                m = dY_row
-
-        dX_row = rstd_row[:, None] * m
-
-        dX_row += (rstd_row[:, None]) * (
-            -(1 / n_cols) * (rstd_row * rstd_row * tl.sum(m * X_row, axis=1))[:, None] * X_row
-        )
-
-        if elementwise_affine and COMPUTE_DW:
-            if casting_mode == _CASTING_MODE_LLAMA:
-                # TODO(tcc): use tl.sum(..., dtype=tl.float32) once we upgrade to triton>=3.3.0
-                dW_row += tl.sum((dY_row * (X_row * rstd_row[:, None]).to(X_dtype)).to(tl.float32), 0)
-            else:
-                # here X_row is already in fp32 (see previous if block)
-                dW_row += tl.sum(dY_row * (X_row * rstd_row[:, None]), 0)
-
-        tl.store(
-            dX_ptr + row_idx[:, None] * dX_row_stride + col_offsets[None, :],
-            dX_row,
-            mask=row_mask[:, None] & col_mask[None, :],
-        )
-
-    if elementwise_affine and COMPUTE_DW:
-        tl.store(dW_ptr + pid * dW_row_stride + col_offsets, dW_row, mask=col_mask)
+_block_rms_norm_vjp = vtc.autodiff(
+    _block_rms_norm_forward_kernel, fast_math=True, zeroed_grad_args=("X_ptr",), saved_output_args=("RSTD_ptr",)
+)
 
 
 _str_to_casting_mode = {
@@ -495,6 +301,7 @@ def rms_norm_forward(X, W, eps, offset, casting_mode, row_mode):
                 casting_mode,
                 elementwise_affine=elementwise_affine,
                 BLOCK_SIZE=BLOCK_SIZE,
+                WEIGHT_DTYPE=None,
                 num_warps=num_warps,
                 **kernel_args,  # XPU-specific optimization
             )
@@ -517,114 +324,49 @@ def rms_norm_forward(X, W, eps, offset, casting_mode, row_mode):
                 casting_mode,
                 elementwise_affine=elementwise_affine,
                 BLOCK_SIZE=BLOCK_SIZE,
+                WEIGHT_DTYPE=None,
                 num_warps=num_warps,
                 **kernel_args,  # XPU-specific optimization
             )
     return Y.view(*shape), X, RSTD, BLOCK_SIZE, num_warps, casting_mode
 
 
-def rms_norm_backward(dY, X, W, RSTD, offset, casting_mode, BLOCK_SIZE, num_warps, in_place, row_mode, needs_dw=None):
-    shape = dY.shape
-    dim = shape[-1]
-    dY = dY.view(-1, dim)
-    n_rows, n_cols = dY.shape
-
-    sm_count = 1
-    if X.device.type == "cuda":
-        sm_count = torch.cuda.get_device_properties(X.device).multi_processor_count
-    elif X.device.type == "xpu":
-        sm_count = torch.xpu.get_device_properties(X.device).gpu_eu_count
-    elif X.device.type == "npu":
-        sm_count = get_npu_core_count()
-
-    if W is not None:
-        elementwise_affine = True
-        compute_dw = elementwise_affine if needs_dw is None else (elementwise_affine and needs_dw)
-        # fp32 for numerical stability especially.
-        _dW = torch.empty((sm_count, n_cols), dtype=torch.float32, device=W.device) if compute_dw else None
+def rms_norm_backward(dY, X, W, RSTD, eps, offset, casting_mode, BLOCK_SIZE, num_warps, in_place, row_mode, needs_dw):
+    n_rows, n_cols = X.shape
+    dy = dY.view(n_rows, n_cols)
+    dx = torch.zeros_like(X)
+    # All rows contribute to the same weight. Keep the reduction in FP32.
+    dw = torch.zeros_like(W, dtype=torch.float32) if needs_dw else None
+    if BLOCK_SIZE > 256 or n_rows < 4096 * 8 or row_mode:
+        vjp, grid = _rms_norm_vjp, (n_rows,)
+        options = {}
     else:
-        elementwise_affine = False
-        compute_dw = False
-        _dW = None
-
-    if n_cols > BLOCK_SIZE:
-        raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
-    rows_per_program = math.ceil(n_rows / sm_count)
-    grid = (sm_count,)
-
-    if in_place is True:
-        dX = dY
-    else:
-        # Both backward kernels write every element of dX, so no zero-fill is needed.
-        dX = torch.empty_like(dY)
-
-    # XPU-specific optimization
-    kernel_args = {}
-    if X.device.type == "xpu":
-        set_large_grf_mode(kernel_args)
-
+        block_row = 16
+        vjp, grid = _block_rms_norm_vjp, (triton.cdiv(n_rows, block_row),)
+        options = {"n_rows": n_rows, "BLOCK_ROW": block_row}
     with device_context(X.device):
-        if BLOCK_SIZE > 256 or n_rows < 4096 * 8 or row_mode:
-            _rms_norm_backward_kernel[grid](
-                dY,
-                dY.stride(0),
-                dX,
-                dX.stride(0),
-                X,
-                X.stride(0),
-                torch_to_triton_dtype[X.dtype],
-                W,
-                W.stride(0) if elementwise_affine else 0,
-                RSTD,
-                RSTD.stride(0),
-                _dW,
-                _dW.stride(0) if compute_dw else 0,
-                n_rows,
-                n_cols,
-                offset,
-                rows_per_program,
-                casting_mode,
-                elementwise_affine=elementwise_affine,
-                BLOCK_SIZE=BLOCK_SIZE,
-                COMPUTE_DW=compute_dw,
-                num_warps=num_warps,
-                **kernel_args,  # XPU-specific optimization
-            )
-        else:
-            BLOCK_ROW = 16
-            kernel_args["BLOCK_ROW"] = BLOCK_ROW
-            _block_rms_norm_backward_kernel[grid](
-                dY,
-                dY.stride(0),
-                dX,
-                dX.stride(0),
-                X,
-                X.stride(0),
-                torch_to_triton_dtype[X.dtype],
-                W,
-                W.stride(0) if elementwise_affine else 0,
-                RSTD,
-                RSTD.stride(0),
-                _dW,
-                _dW.stride(0) if compute_dw else 0,
-                n_rows,
-                n_cols,
-                offset,
-                casting_mode,
-                elementwise_affine=elementwise_affine,
-                BLOCK_SIZE=BLOCK_SIZE,
-                COMPUTE_DW=compute_dw,
-                num_warps=num_warps,
-                **kernel_args,  # XPU-specific optimization
-            )
-    dX = dX.view(*shape)
-
-    if compute_dw:
-        dW = _dW.sum(dim=0).to(W.dtype)
-    else:
-        dW = None
-
-    return dX, dW
+        vjp[grid](
+            vtc.DuplicatedNoNeed.from_seed(dy),
+            dy.stride(0),
+            vtc.Duplicated(X, dx),
+            X.stride(0),
+            vtc.Duplicated(W.float(), dw) if needs_dw else vtc.Const(W),
+            W.stride(0) if W is not None else 0,
+            vtc.Const(RSTD),
+            RSTD.stride(0),
+            n_cols=n_cols,
+            eps=eps,
+            offset=offset,
+            casting_mode=casting_mode,
+            elementwise_affine=W is not None,
+            WEIGHT_DTYPE=torch_to_triton_dtype[W.dtype] if W is not None else None,
+            BLOCK_SIZE=BLOCK_SIZE,
+            num_warps=num_warps,
+            **options,
+        )
+    if in_place:
+        dx = dy.copy_(dx)
+    return dx.view_as(dY), dw.to(W.dtype) if needs_dw else None
 
 
 class LigerRMSNormFunction(torch.autograd.Function):
@@ -664,6 +406,7 @@ class LigerRMSNormFunction(torch.autograd.Function):
             X = X.full_tensor()
 
         Y, X, RSTD, BLOCK_SIZE, num_warps, casting_mode = rms_norm_forward(X, W, eps, offset, casting_mode, row_mode)
+        ctx.eps = eps
         ctx.offset = offset
         ctx.casting_mode = casting_mode
         ctx.in_place = in_place
@@ -702,6 +445,7 @@ class LigerRMSNormFunction(torch.autograd.Function):
             X,
             W,
             RSTD,
+            ctx.eps,
             ctx.offset,
             ctx.casting_mode,
             ctx.BLOCK_SIZE,
