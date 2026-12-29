@@ -1,9 +1,9 @@
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from liger_kernel.ops.utils import exp_excess
-from liger_kernel.ops.utils import expm1
 from liger_kernel.ops.utils import target_nll
 
 # Loss type constants for Triton constexpr branching
@@ -26,6 +26,28 @@ _str_to_loss_type = {
 
 
 @triton.jit
+def _selected_logp(LOGITS, idx, SHIFT_LOGITS, TEMPERATURE: tl.constexpr, N: tl.constexpr, BLOCK_N: tl.constexpr):
+    m_i = float("-inf")
+    l_others = 0.0
+    for start in range(0, N, BLOCK_N):
+        cols = start + tl.arange(0, BLOCK_N)
+        logits = tl.load(LOGITS + cols, mask=cols < N, other=float("-inf")).to(tl.float32) / TEMPERATURE
+        # The row shift cancels in target_nll. Use a passive alias when
+        # generating its VJP so it contributes no rounding error at the max.
+        if SHIFT_LOGITS is None:
+            shift = logits
+        else:
+            shift = tl.load(SHIFT_LOGITS + cols, mask=cols < N, other=float("-inf")).to(tl.float32) / TEMPERATURE
+        new_m_i = tl.maximum(m_i, tl.max(shift))
+        alpha = tl.exp(m_i - new_m_i)
+        l_others = l_others * alpha + tl.sum(tl.where(cols != idx, tl.exp(logits - new_m_i), 0.0))
+        m_i = new_m_i
+
+    x = tl.load(LOGITS + idx).to(tl.float32) / TEMPERATURE
+    return -target_nll(x, m_i, l_others)
+
+
+@triton.jit
 def _selective_log_softmax_kernel(
     LOGITS,
     INPUT_IDS,
@@ -39,6 +61,7 @@ def _selective_log_softmax_kernel(
     L: tl.constexpr,
     N: tl.constexpr,
     BLOCK_N: tl.constexpr = 4096,
+    SHIFT_LOGITS=None,
 ):
     off_b = tl.program_id(0).cast(tl.int64)
     off_l = tl.program_id(1).cast(tl.int64)
@@ -53,22 +76,16 @@ def _selective_log_softmax_kernel(
         if not_skip == 0:
             return
 
-    ids = tl.load(INPUT_IDS)
-    m_i = float("-inf")
-    l_others = 0.0
-    for start in range(0, N, BLOCK_N):
-        cols = start + tl.arange(0, BLOCK_N)
-        logits = tl.load(LOGITS + cols, mask=cols < N, other=float("-inf")).to(tl.float32) / TEMPERATURE
-        new_m_i = tl.maximum(m_i, tl.max(logits))
-        alpha = tl.exp(m_i - new_m_i)
-        l_others = l_others * alpha + tl.sum(tl.where(cols != ids, tl.exp(logits - new_m_i), 0.0))
-        m_i = new_m_i
-
-    x = tl.load(LOGITS + ids).to(tl.float32) / TEMPERATURE
-    tl.store(LOG_P, -target_nll(x, m_i, l_others))
+    idx = tl.load(INPUT_IDS)
+    if SHIFT_LOGITS is not None:
+        SHIFT_LOGITS += off_b * (L + 1) * N + off_l * N
+    logp = _selected_logp(LOGITS, idx, SHIFT_LOGITS, TEMPERATURE, N, BLOCK_N)
+    tl.store(LOG_P, logp)
 
 
-# compue old_logp and ref_logp, it reduce 10G peak Memory. it does not requires grad
+_selected_vjp = vtc.autodiff(_selective_log_softmax_kernel, fast_math=True, zeroed_grad_args=("LOGITS",))
+
+
 @torch.no_grad
 def fused_selective_log_softmax(logits: torch.Tensor, input_ids: torch.Tensor, temperature: float = 0.9, mask=None):
     assert logits.is_contiguous()
@@ -91,6 +108,7 @@ def fused_selective_log_softmax(logits: torch.Tensor, input_ids: torch.Tensor, t
         mask.stride(1) if mask is not None else 0,
         L,
         N,
+        SHIFT_LOGITS=None,
         **kwargs,
     )
     return log_p
@@ -129,6 +147,8 @@ def _grpo_loss_fwd_kernel(
     L: tl.constexpr,
     N: tl.constexpr,
     BLOCK_N: tl.constexpr = 4096,
+    DETACHED_LOGP=None,
+    SHIFT_LOGITS=None,
 ):
     off_b = tl.program_id(0).cast(tl.int64)
     off_l = tl.program_id(1).cast(tl.int64)
@@ -143,22 +163,11 @@ def _grpo_loss_fwd_kernel(
     INPUT_IDS += off_b * L + off_l
     ADVANTAGES += off_b
     LOSS += off_b * L + off_l
-    LOGP += off_b * L + off_l
-    IS_CLIPPED += off_b * L + off_l
 
     idx = tl.load(INPUT_IDS)
-    m_i = float("-inf")
-    l_others = 0.0
-    for start in range(0, N, BLOCK_N):
-        cols = start + tl.arange(0, BLOCK_N)
-        logits = tl.load(LOGITS + cols, mask=cols < N, other=float("-inf")).to(tl.float32) / TEMPERATURE
-        new_m_i = tl.maximum(m_i, tl.max(logits))
-        alpha = tl.exp(m_i - new_m_i)
-        l_others = l_others * alpha + tl.sum(tl.where(cols != idx, tl.exp(logits - new_m_i), 0.0))
-        m_i = new_m_i
-
-    x = tl.load(LOGITS + idx).to(tl.float32) / TEMPERATURE
-    logp = -target_nll(x, m_i, l_others)
+    if SHIFT_LOGITS is not None:
+        SHIFT_LOGITS += off_b * (L + 1) * N + off_l * N
+    logp = _selected_logp(LOGITS, idx, SHIFT_LOGITS, TEMPERATURE, N, BLOCK_N)
     if OLD_LOGP is None:
         old_logp = logp
     else:
@@ -169,7 +178,7 @@ def _grpo_loss_fwd_kernel(
 
     # Branch based on loss type
     if LOSS_TYPE == 0:  # GRPO/DAPO/BNPO/DR_GRPO: standard PPO clipping
-        coef_2 = tl.clamp(coef_1, 1 - EPS_LOW, 1 + EPS_HIGH)
+        coef_2 = tl.minimum(tl.maximum(coef_1, 1 - EPS_LOW), 1 + EPS_HIGH)
         is_low_clipped = (coef_1 < 1 - EPS_LOW) & (advantage < 0)
         is_high_clipped = (coef_1 > 1 + EPS_HIGH) & (advantage > 0)
         is_clipped = is_low_clipped | is_high_clipped
@@ -183,7 +192,14 @@ def _grpo_loss_fwd_kernel(
     elif LOSS_TYPE == 1:  # CISPO: upper-bound only clipping, detached, multiply by logp
         # Reference: MiniMax-M1 technical report
         # https://github.com/huggingface/trl/blob/035c3ff151b953ca72cdfe0ee966bc1469a26fde/trl/trainer/grpo_trainer.py#L2030
-        coef_2 = tl.minimum(coef_1, EPS_HIGH)  # upper-bound only (EPS_HIGH is the raw bound for CISPO)
+        if DETACHED_LOGP is None:
+            ratio = coef_1
+        else:
+            # CISPO treats the sampling weight as a constant, including
+            # when the differentiable KL term uses a live ratio.
+            saved = tl.load(DETACHED_LOGP + off_b * L + off_l)
+            ratio = tl.exp(saved - old_logp)
+        coef_2 = tl.minimum(ratio, EPS_HIGH)
         per_token_loss = -coef_2 * advantage * logp  # includes logp term
         is_clipped = (coef_1 > EPS_HIGH) & (advantage > 0)
 
@@ -214,329 +230,80 @@ def _grpo_loss_fwd_kernel(
 
     if BETA != 0.0:
         REF_LOGP += off_b * L + off_l
-        KL += off_b * L + off_l
         ref_logp = tl.load(REF_LOGP).to(tl.float32)
         kl = exp_excess(ref_logp - logp)
         if USE_BIAS_CORRECTION_KL:
             # Importance-sampling-corrected KL (DeepSeek-V3.2): kl *= coef_1
             kl = kl * tl.exp(logp - old_logp)
         per_token_loss += BETA * kl
-        tl.store(KL, kl)
+        if KL is not None:
+            tl.store(KL + off_b * L + off_l, kl)
 
     tl.store(LOSS, per_token_loss)
-    tl.store(LOGP, logp)
-    tl.store(IS_CLIPPED, is_clipped)
+    if LOGP is not None:
+        tl.store(LOGP + off_b * L + off_l, logp)
+        tl.store(IS_CLIPPED + off_b * L + off_l, is_clipped)
 
 
-# Sequence-level forward kernel: uses pre-computed coef_1 per sequence
+_grpo_vjp = vtc.autodiff(_grpo_loss_fwd_kernel, fast_math=True, zeroed_grad_args=("LOGITS",))
+
+
 @triton.jit
 def _grpo_loss_fwd_kernel_seq(
     LOGP,
+    OLD_LOGP,
     REF_LOGP,
     COMPLETION_MASK,
     ADVANTAGES,
-    COEF_1,  # Pre-computed sequence-level importance weight, post delta-clamp (B,)
-    COEF_1_RAW,  # Pre-computed sequence-level importance weight, pre delta-clamp (B,)
-    COEF_2,  # Pre-computed clipped coef (B,)
-    IS_CLIPPED_SEQ,  # Pre-computed clipping indicator (B,)
-    VLLM_IS_RATIO,  # vLLM importance sampling ratio (B, L) or (B, 1) or None
-    VLLM_IS_RATIO_STRIDE,  # stride for VLLM_IS_RATIO (L for per-token, 1 for per-sequence)
+    VLLM_IS_RATIO,
+    VLLM_IS_RATIO_STRIDE,
     LOSS,
     KL,
     IS_CLIPPED,
     BETA: tl.constexpr,
     USE_BIAS_CORRECTION_KL: tl.constexpr,
+    EPS_LOW: tl.constexpr,
+    EPS_HIGH: tl.constexpr,
+    DELTA: tl.constexpr,
     L: tl.constexpr,
+    BLOCK_L: tl.constexpr,
 ):
-    off_b = tl.program_id(0).cast(tl.int64)
-    off_l = tl.program_id(1).cast(tl.int64)
-
+    # Keep the sequence reduction in the primal so its VJP propagates
+    # the effects of clipping and KL correction across all valid tokens.
+    b = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_L)
+    offs = b * L + cols
+    valid = cols < L
     if COMPLETION_MASK is not None:
-        COMPLETION_MASK += off_b * L + off_l
-        not_skip = tl.load(COMPLETION_MASK)
-        if not_skip == 0:
-            return
-
-    ADVANTAGES += off_b
-    COEF_1 += off_b
-    COEF_1_RAW += off_b
-    COEF_2 += off_b
-    IS_CLIPPED_SEQ += off_b
-    LOSS += off_b * L + off_l
-    IS_CLIPPED += off_b * L + off_l
-
-    # Load pre-computed sequence-level coefficients
-    coef_1 = tl.load(COEF_1).to(tl.float32)
-    coef_2 = tl.load(COEF_2).to(tl.float32)
-    is_clipped_seq = tl.load(IS_CLIPPED_SEQ)
-
-    advantage = tl.load(ADVANTAGES).to(tl.float32)
-    per_token_loss1 = coef_1 * advantage
-    per_token_loss2 = coef_2 * advantage
-    per_token_loss = -tl.minimum(per_token_loss1, per_token_loss2)
-
-    # Apply vLLM importance sampling correction BEFORE adding KL
+        valid = valid & (tl.load(COMPLETION_MASK + offs, mask=valid, other=0) != 0)
+    logp = tl.load(LOGP + offs, mask=valid, other=0.0).to(tl.float32)
+    old = tl.load(OLD_LOGP + offs, mask=valid, other=0.0).to(tl.float32)
+    length = tl.maximum(tl.sum(valid.to(tl.float32), axis=0), 1.0)
+    ratio = tl.exp(tl.sum(logp - old, axis=0) / length)
+    advantage = tl.load(ADVANTAGES + b).to(tl.float32)
+    clipped = tl.minimum(tl.maximum(ratio, 1.0 - EPS_LOW), 1.0 + EPS_HIGH)
+    raw = ratio
+    if DELTA != 0.0:
+        raw = tl.minimum(raw, DELTA)
+    loss = -tl.minimum(raw * advantage, clipped * advantage)
     if VLLM_IS_RATIO is not None:
-        vllm_is_ratio = tl.load(VLLM_IS_RATIO + off_b * VLLM_IS_RATIO_STRIDE + off_l % VLLM_IS_RATIO_STRIDE).to(
-            tl.float32
-        )
-        per_token_loss = per_token_loss * vllm_is_ratio
-
+        idx = b * VLLM_IS_RATIO_STRIDE + cols % VLLM_IS_RATIO_STRIDE
+        loss = loss * tl.load(VLLM_IS_RATIO + idx, mask=valid, other=0.0).to(tl.float32)
     if BETA != 0.0:
-        logp = tl.load(LOGP + off_b * L + off_l).to(tl.float32)
-        REF_LOGP += off_b * L + off_l
-        KL += off_b * L + off_l
-        ref_logp = tl.load(REF_LOGP).to(tl.float32)
-        kl = exp_excess(ref_logp - logp)
+        ref = tl.load(REF_LOGP + offs, mask=valid, other=0.0).to(tl.float32)
+        kl = exp_excess(ref - logp)
         if USE_BIAS_CORRECTION_KL:
-            # Importance-sampling-corrected KL (DeepSeek-V3.2): kl *= coef_1.
-            # Use the pre-clamp sequence-level coef_1 to match TRL — the same coef_1
-            # that was passed to ``per_token_kl * coef_1`` upstream of the delta clamp.
-            kl = kl * tl.load(COEF_1_RAW).to(tl.float32)
-        per_token_loss += BETA * kl
-        tl.store(KL, kl)
-
-    tl.store(LOSS, per_token_loss)
-    tl.store(IS_CLIPPED, is_clipped_seq)  # Same for all tokens in sequence
-
-
-# Sequence-level backward kernel
-@triton.jit
-def _grpo_loss_bwd_kernel_seq(
-    DLOSS,
-    DLOSS_SUM,
-    DKL_SUM,
-    DLOGITS,
-    LOGITS,
-    OLD_LOGP,
-    REF_LOGP,
-    INPUT_IDS,
-    ADVANTAGES,
-    COMPLETION_MASK,
-    LOGP,
-    COEF_1,  # Pre-computed sequence-level importance weight (B,)
-    SEQ_LEN,  # Number of valid tokens per sequence (B,)
-    # constexpr for the fp64 reason in _selective_log_softmax_kernel above.
-    TEMPERATURE: tl.constexpr,
-    BETA: tl.constexpr,
-    USE_BIAS_CORRECTION_KL: tl.constexpr,
-    EPS_LOW: tl.constexpr,
-    EPS_HIGH: tl.constexpr,
-    DELTA: tl.constexpr,
-    loss_stride0,
-    loss_stride1,
-    L: tl.constexpr,
-    N: tl.constexpr,
-    BLOCK_N: tl.constexpr = 4096,
-):
-    off_b = tl.program_id(0).cast(tl.int64)
-    off_l = tl.program_id(1).cast(tl.int64)
-
-    DLOGITS += off_b * (L + 1) * N + off_l * N
-    if COMPLETION_MASK is not None:
-        COMPLETION_MASK += off_b * L + off_l
-        not_skip = tl.load(COMPLETION_MASK)
-        if not_skip == 0:
-            for start in range(0, N, BLOCK_N):
-                cols = tl.arange(0, BLOCK_N) + start
-                tl.store(DLOGITS + cols, 0.0, mask=cols < N)
-            return
-
-    LOGITS += off_b * (L + 1) * N + off_l * N
-    DLOSS += off_b * loss_stride0 + off_l * loss_stride1
-    DLOSS_SUM += off_b
-    INPUT_IDS += off_b * L + off_l
-    ADVANTAGES += off_b
-    LOGP += off_b * L + off_l
-    COEF_1 += off_b
-    SEQ_LEN += off_b
-
-    dloss = tl.load(DLOSS).to(tl.float32)
-    dloss_sum = tl.load(DLOSS_SUM).to(tl.float32)
-    logp = tl.load(LOGP).to(tl.float32)
-    coef_1 = tl.load(COEF_1).to(tl.float32)
-    seq_len = tl.load(SEQ_LEN).to(tl.float32)
-
-    idx = tl.load(INPUT_IDS)
-    x = tl.load(LOGITS + idx).to(tl.float32) / TEMPERATURE
-    lse = x - logp
-
-    advantage = tl.load(ADVANTAGES).to(tl.float32)
-    coef_2 = tl.clamp(coef_1, 1 - EPS_LOW, 1 + EPS_HIGH)
-    if DELTA != 0.0:
-        coef_1_for_loss = tl.minimum(coef_1, DELTA)
-    else:
-        coef_1_for_loss = coef_1
-    per_token_loss1 = coef_1_for_loss * advantage
-    per_token_loss2 = coef_2 * advantage
-    is_unclipped = per_token_loss2 >= per_token_loss1
-
-    # For sequence-level: gradient flows through mean, so scale by coef_1/seq_len
-    # d(loss)/d(logp) = -advantage * coef_1 / seq_len (when unclipped and not delta-clamped)
-    dlogp = -coef_1 * advantage / seq_len * is_unclipped * dloss_sum
-    if DELTA != 0.0:
-        dlogp = dlogp * (coef_1 <= DELTA)
-
-    if BETA != 0.0:
-        REF_LOGP += off_b * L + off_l
-        ref_logp = tl.load(REF_LOGP).to(tl.float32)
-        if USE_BIAS_CORRECTION_KL:
-            # The shared ratio contributes every token's upstream-weighted KL.
-            dkl_sum = tl.load(DKL_SUM + off_b).to(tl.float32)
-            dlogp += BETA * (coef_1 * -expm1(ref_logp - logp) * dloss + dkl_sum / seq_len)
-        else:
-            dlogp += BETA * -expm1(ref_logp - logp) * dloss
-
-    dlogp = dlogp / TEMPERATURE
-    if dlogp == 0.0:
-        for start_n in tl.range(0, N, BLOCK_N):
-            cols = start_n + tl.arange(0, BLOCK_N)
-            tl.store(DLOGITS + cols, 0.0, mask=cols < N)
-        return
-    tl.debug_barrier()
-    for start_n in tl.range(0, N, BLOCK_N):
-        cols = start_n + tl.arange(0, BLOCK_N)
-        logits = tl.load(LOGITS + cols, mask=cols < N, other=-float("inf")).to(tl.float32) / TEMPERATURE
-        probs = tl.exp(logits - lse)
-        # 1 - p_y from the accurate logp; 1 - probs is 0 once p_y rounds to 1
-        dlogits = tl.where(cols == idx, -expm1(logp), -probs) * dlogp
-        tl.store(DLOGITS + cols, dlogits, mask=cols < N)
+            kl *= ratio
+        loss = loss + BETA * kl
+        if KL is not None:
+            tl.store(KL + offs, kl, mask=valid)
+    tl.store(LOSS + offs, loss, mask=valid)
+    if IS_CLIPPED is not None:
+        flag = ((ratio < 1.0 - EPS_LOW) & (advantage < 0)) | ((ratio > 1.0 + EPS_HIGH) & (advantage > 0))
+        tl.store(IS_CLIPPED + offs, flag, mask=valid)
 
 
-@triton.jit
-def _grpo_loss_bwd_kernel(
-    DLOSS,
-    DLOGITS,
-    LOGITS,
-    OLD_LOGP,
-    REF_LOGP,
-    INPUT_IDS,
-    ADVANTAGES,
-    COMPLETION_MASK,
-    LOGP,
-    VLLM_IS_RATIO,
-    VLLM_IS_RATIO_STRIDE,
-    PHI_SEQ,  # VESPO gamma weight per sequence (B,) or None
-    # constexpr for the fp64 reason in _selective_log_softmax_kernel above.
-    TEMPERATURE: tl.constexpr,
-    BETA: tl.constexpr,
-    EPS_LOW: tl.constexpr,
-    EPS_HIGH: tl.constexpr,
-    LOSS_TYPE: tl.constexpr,
-    SAPO_TEMP_POS: tl.constexpr,
-    SAPO_TEMP_NEG: tl.constexpr,
-    DELTA: tl.constexpr,
-    USE_BIAS_CORRECTION_KL: tl.constexpr,
-    loss_stride0,
-    loss_stride1,
-    L: tl.constexpr,
-    N: tl.constexpr,
-    BLOCK_N: tl.constexpr = 4096,
-):
-    off_b = tl.program_id(0).cast(tl.int64)
-    off_l = tl.program_id(1).cast(tl.int64)
-
-    DLOGITS += off_b * (L + 1) * N + off_l * N
-    if COMPLETION_MASK is not None:
-        COMPLETION_MASK += off_b * L + off_l
-        not_skip = tl.load(COMPLETION_MASK)
-        if not_skip == 0:
-            for start in range(0, N, BLOCK_N):
-                cols = tl.arange(0, BLOCK_N) + start
-                tl.store(DLOGITS + cols, 0.0, mask=cols < N)
-            return
-
-    LOGITS += off_b * (L + 1) * N + off_l * N
-    DLOSS += off_b * loss_stride0 + off_l * loss_stride1
-    INPUT_IDS += off_b * L + off_l
-    ADVANTAGES += off_b
-    LOGP += off_b * L + off_l
-
-    dloss = tl.load(DLOSS).to(tl.float32)
-    logp = tl.load(LOGP).to(tl.float32)
-
-    idx = tl.load(INPUT_IDS)
-    x = tl.load(LOGITS + idx).to(tl.float32) / TEMPERATURE
-    lse = x - logp
-    if OLD_LOGP is None:
-        old_logp = logp
-    else:
-        OLD_LOGP += off_b * L + off_l
-        old_logp = tl.load(OLD_LOGP).to(tl.float32)
-    coef_1 = tl.exp(logp - old_logp)
-    advantage = tl.load(ADVANTAGES).to(tl.float32)
-
-    # Branch based on loss type for gradient computation
-    if LOSS_TYPE == 0:  # GRPO/DAPO/BNPO/DR_GRPO: standard PPO clipping
-        coef_2 = tl.clamp(coef_1, 1 - EPS_LOW, 1 + EPS_HIGH)
-        if DELTA != 0.0:
-            coef_1_for_loss = tl.minimum(coef_1, DELTA)
-        else:
-            coef_1_for_loss = coef_1
-        per_token_loss1 = coef_1_for_loss * advantage
-        per_token_loss2 = coef_2 * advantage
-        mask = per_token_loss2 >= per_token_loss1
-        # Gradient uses original coef_1; zero when delta-clamped (constant → no gradient)
-        dlogp = -coef_1 * advantage * mask
-        if DELTA != 0.0:
-            dlogp = dlogp * (coef_1 <= DELTA)
-
-    elif LOSS_TYPE == 1:  # CISPO: coef_2 is DETACHED, so gradient only flows through logp
-        # loss = -coef_2 * advantage * logp, where coef_2 = clamp(coef_1, max=eps_high).detach()
-        # d(loss)/d(logp) = -coef_2 * advantage (coef_2 treated as constant due to detach)
-        coef_2 = tl.minimum(coef_1, EPS_HIGH)
-        dlogp = -coef_2 * advantage
-
-    elif LOSS_TYPE == 2:  # SAPO: gradient through sigmoid gating
-        # loss = -sapo_coef * advantage, where sapo_coef = sigmoid(τ*(ρ-1)) * 4/τ
-        # d(loss)/d(logp) = -advantage * d(sapo_coef)/d(coef_1) * d(coef_1)/d(logp)
-        # d(coef_1)/d(logp) = coef_1 (since coef_1 = exp(logp - old_logp))
-        # d(sapo_coef)/d(coef_1) = d/d(coef_1)[sigmoid(τ*(coef_1-1)) * 4/τ]
-        #                       = τ * sigmoid' * 4/τ = 4 * sigmoid * (1 - sigmoid)
-        # (the τ factors cancel out in the derivative)
-        temperature = tl.where(advantage > 0, SAPO_TEMP_POS, SAPO_TEMP_NEG)
-        sigmoid_input = temperature * (coef_1 - 1.0)
-        sigmoid_val = tl.sigmoid(sigmoid_input)
-        d_sapo_d_coef1 = 4.0 * sigmoid_val * (1.0 - sigmoid_val)
-        dlogp = -advantage * d_sapo_d_coef1 * coef_1
-
-    elif LOSS_TYPE == 3:  # VESPO: detached gamma weighting on per-token logp
-        # loss = -phi_seq * advantage * logp; phi_seq is detached → ∂loss/∂logp = -phi_seq * advantage
-        phi_seq = tl.load(PHI_SEQ + off_b).to(tl.float32)
-        dlogp = -phi_seq * advantage
-
-    # Apply vLLM IS ratio to PPO gradient (before KL gradient)
-    # VESPO folds vllm correction into phi_seq, so we skip it here.
-    if VLLM_IS_RATIO is not None and LOSS_TYPE != 3:
-        # Use modulo to support both (B, L) per-token and (B, 1) per-sequence shapes
-        vllm_is_ratio = tl.load(VLLM_IS_RATIO + off_b * VLLM_IS_RATIO_STRIDE + off_l % VLLM_IS_RATIO_STRIDE).to(
-            tl.float32
-        )
-        dlogp = dlogp * vllm_is_ratio
-
-    if BETA != 0.0:
-        REF_LOGP += off_b * L + off_l
-        ref_logp = tl.load(REF_LOGP).to(tl.float32)
-        if USE_BIAS_CORRECTION_KL:
-            # d(kl * coef_1)/d(logp) = coef_1 * (logp - ref_logp), where coef_1 = exp(logp - old_logp)
-            dlogp += BETA * coef_1 * (logp - ref_logp)
-        else:
-            dlogp += BETA * -expm1(ref_logp - logp)
-
-    dlogp = dlogp * dloss / TEMPERATURE
-    if dlogp == 0.0:
-        for start_n in tl.range(0, N, BLOCK_N):
-            cols = start_n + tl.arange(0, BLOCK_N)
-            tl.store(DLOGITS + cols, 0.0, mask=cols < N)
-        return
-    tl.debug_barrier()
-    for start_n in tl.range(0, N, BLOCK_N):
-        cols = start_n + tl.arange(0, BLOCK_N)
-        logits = tl.load(LOGITS + cols, mask=cols < N, other=-float("inf")).to(tl.float32) / TEMPERATURE
-        probs = tl.exp(logits - lse)
-        # 1 - p_y from the accurate logp; 1 - probs is 0 once p_y rounds to 1
-        dlogits = tl.where(cols == idx, -expm1(logp), -probs) * dlogp
-        tl.store(DLOGITS + cols, dlogits, mask=cols < N)
+_sequence_vjp = vtc.autodiff(_grpo_loss_fwd_kernel_seq, fast_math=True, zeroed_grad_args=("LOGP",))
 
 
 def _compute_dapo_normalizer(completion_mask, num_items_in_batch=None):
@@ -696,41 +463,14 @@ class GrpoLossFunction(torch.autograd.Function):
         kl = torch.zeros_like(loss) if beta != 0.0 else None
 
         if importance_sampling_level == "sequence":
-            # Sequence-level: pre-compute sequence importance weights, then use Triton kernel
-            # Step 1: Get per-token log probs
-            per_token_logps = fused_selective_log_softmax(logits, completion_ids, temperature, completion_mask)
-
-            # Step 2: Compute sequence-level importance weights
-            if old_logp is None:
-                log_ratio = torch.zeros_like(per_token_logps)
-            else:
-                log_ratio = per_token_logps - old_logp
-
-            seq_lens = mask.sum(-1).clamp(min=1.0)  # (B,)
-            seq_log_importance = (log_ratio * mask).sum(-1) / seq_lens  # (B,)
-            coef_1 = torch.exp(seq_log_importance)  # (B,)
-            coef_2 = torch.clamp(coef_1, 1 - eps_low, 1 + eps_high)  # (B,)
-
-            # Compute is_clipped at sequence level (using original coef_1)
-            is_clipped_seq = ((coef_1 < 1 - eps_low) & (advantages < 0)) | ((coef_1 > 1 + eps_high) & (advantages > 0))
-            is_clipped_seq = is_clipped_seq.float()  # (B,)
-
-            # Apply delta clamp for loss computation (keep original coef_1 for backward)
-            if delta is not None:
-                coef_1_for_loss = torch.clamp(coef_1, max=delta)
-            else:
-                coef_1_for_loss = coef_1
-
-            # Step 3: Run Triton kernel with pre-computed logps and coefficients
-            _grpo_loss_fwd_kernel_seq[(B, L)](
-                per_token_logps,
+            completion_ids = completion_ids[:, -L:]
+            logp = fused_selective_log_softmax(logits, completion_ids, temperature, completion_mask)
+            _grpo_loss_fwd_kernel_seq[(B,)](
+                logp,
+                logp if old_logp is None else old_logp,
                 ref_logp,
                 completion_mask,
                 advantages,
-                coef_1_for_loss.contiguous(),
-                coef_1.contiguous(),  # COEF_1_RAW: pre delta-clamp, for bias-corrected KL
-                coef_2.contiguous(),
-                is_clipped_seq.contiguous(),
                 vllm_is_ratio_ptr,
                 vllm_is_ratio_stride,
                 loss,
@@ -738,24 +478,11 @@ class GrpoLossFunction(torch.autograd.Function):
                 is_clipped,
                 beta,
                 use_bias_correction_kl,
+                eps_low,
+                eps_high,
+                delta_val,
                 L,
-                num_warps=1,
-            )
-
-            # Save extra tensors for backward
-            ctx.save_for_backward(
-                logits,
-                old_logp,
-                ref_logp,
-                completion_ids,
-                advantages,
-                completion_mask,
-                per_token_logps,
-                mask,
-                coef_1,
-                seq_lens,
-                vllm_is_ratio_ptr,
-                kl if use_bias_correction_kl else None,
+                triton.next_power_of_2(L),
             )
         else:
             # Token-level: use optimized Triton kernel with LOSS_TYPE branching
@@ -786,20 +513,22 @@ class GrpoLossFunction(torch.autograd.Function):
                 use_bias_correction_kl,
                 L,
                 N,
+                DETACHED_LOGP=None,
+                SHIFT_LOGITS=None,
                 **kwargs,
             )
-            ctx.save_for_backward(
-                logits,
-                old_logp,
-                ref_logp,
-                completion_ids,
-                advantages,
-                completion_mask,
-                logp,
-                mask,
-                vllm_is_ratio_ptr,
-                phi_seq,
-            )
+        ctx.save_for_backward(
+            logits,
+            old_logp,
+            ref_logp,
+            completion_ids,
+            advantages,
+            completion_mask,
+            logp,
+            mask,
+            vllm_is_ratio_ptr,
+            phi_seq,
+        )
 
         ctx.infos = (
             temperature,
@@ -863,37 +592,20 @@ class GrpoLossFunction(torch.autograd.Function):
             num_items_in_batch,
         ) = ctx.infos
 
-        if importance_sampling_level == "sequence":
-            (
-                logits,
-                old_logp,
-                ref_logp,
-                completion_ids,
-                advantages,
-                completion_mask,
-                logp,
-                mask,
-                coef_1,
-                seq_lens,
-                vllm_is_ratio,
-                kl,
-            ) = saved_tensors
-            phi_seq = None
-        else:
-            (
-                logits,
-                old_logp,
-                ref_logp,
-                completion_ids,
-                advantages,
-                completion_mask,
-                logp,
-                mask,
-                vllm_is_ratio,
-                phi_seq,
-            ) = saved_tensors
+        (
+            logits,
+            old_logp,
+            ref_logp,
+            completion_ids,
+            advantages,
+            completion_mask,
+            logp,
+            mask,
+            vllm_is_ratio,
+            phi_seq,
+        ) = saved_tensors
 
-        _, L_ADD_1, N = logits.shape
+        N = logits.shape[-1]
 
         # Compute per-token gradient scaling based on loss_type
         if not reduce:
@@ -911,68 +623,69 @@ class GrpoLossFunction(torch.autograd.Function):
         elif loss_type == "luspo":
             # loss = mean(per_token_loss * seq_lens), mean divides by B*L
             seq_lens_bwd = mask.sum(-1, keepdim=True).clamp(min=1.0)
-            # The backward kernels index DLOSS per token (off_b * stride0 + off_l * stride1), so the
+            # The VJP takes one seed per token. The
             # per-sequence (B, 1) scale must be materialized as a (B, L) tensor like the other loss types.
             dloss = (dloss_input * seq_lens_bwd / (B * L)).expand(B, L).contiguous()
         else:
             raise ValueError(f"Unknown loss_type: {loss_type}")
 
-        dlogits = logits.data if inplace else torch.empty_like(logits)
         kwargs = {"BLOCK_N": 4096, "num_stages": 1, "num_warps": 16}
 
+        def passive(tensor):
+            return vtc.Const(tensor) if tensor is not None else None
+
+        # A missing old policy means a detached copy of the current
+        # log probability. Keep it passive even though the ratio is one.
+        dlogits = torch.zeros_like(logits)
         if importance_sampling_level == "sequence":
-            # Mask before sequence reductions: zero-valued padding outputs can have nonzero upstream gradients.
-            dloss = dloss * mask
-            dkl_sum = (dloss * kl).sum(-1).contiguous() if beta != 0.0 and use_bias_correction_kl else None
-            if vllm_is_ratio is None:
-                dloss_sum = dloss.sum(-1).contiguous()
-            else:
-                if vllm_is_ratio.dim() == 1:
-                    ratio = vllm_is_ratio.unsqueeze(-1)
-                else:
-                    ratio = vllm_is_ratio
-                dloss_sum = (dloss * ratio).sum(-1).contiguous()
-            # Sequence-level backward kernel
-            _grpo_loss_bwd_kernel_seq[(B, L)](
-                dloss,
-                dloss_sum,
-                dkl_sum,
-                dlogits,
-                logits,
-                old_logp,
-                ref_logp,
-                completion_ids,
-                advantages,
-                completion_mask,
-                logp,
-                coef_1,
-                seq_lens,
-                temperature,
+            dlogp = torch.zeros_like(logp)
+            _sequence_vjp[(B,)](
+                vtc.Duplicated(logp, dlogp),
+                passive(logp if old_logp is None else old_logp),
+                passive(ref_logp),
+                passive(completion_mask),
+                passive(advantages),
+                passive(vllm_is_ratio),
+                vllm_is_ratio_stride,
+                vtc.DuplicatedNoNeed.from_seed(dloss.contiguous()),
+                None,
+                None,
                 beta,
                 use_bias_correction_kl,
                 eps_low,
                 eps_high,
                 delta_val,
-                *dloss.stride(),
+                L,
+                triton.next_power_of_2(L),
+            )
+            _selected_vjp[(B, L)](
+                vtc.Duplicated(logits, dlogits),
+                passive(completion_ids),
+                vtc.DuplicatedNoNeed.from_seed(dlogp),
+                passive(completion_mask),
+                temperature,
+                *completion_ids.stride(),
+                *(completion_mask.stride() if completion_mask is not None else (0, 0)),
                 L,
                 N,
+                SHIFT_LOGITS=passive(logits),
                 **kwargs,
             )
         else:
-            # Token-level backward kernel with LOSS_TYPE branching
-            _grpo_loss_bwd_kernel[(B, L)](
-                dloss,
-                dlogits,
-                logits,
-                old_logp,
-                ref_logp,
-                completion_ids,
-                advantages,
-                completion_mask,
-                logp,
-                vllm_is_ratio,
+            _grpo_vjp[(B, L)](
+                vtc.Duplicated(logits, dlogits),
+                passive(logp if old_logp is None else old_logp),
+                passive(ref_logp),
+                passive(completion_ids),
+                passive(completion_mask),
+                passive(advantages),
+                passive(vllm_is_ratio),
                 vllm_is_ratio_stride,
-                phi_seq,
+                passive(phi_seq),
+                vtc.DuplicatedNoNeed.from_seed(dloss.contiguous()),
+                None,  # omit the diagnostic outputs
+                None,
+                None,
                 temperature,
                 beta,
                 eps_low,
@@ -982,13 +695,14 @@ class GrpoLossFunction(torch.autograd.Function):
                 sapo_temperature_neg,
                 delta_val,
                 use_bias_correction_kl,
-                *dloss.stride(),
                 L,
                 N,
+                DETACHED_LOGP=passive(logp) if loss_type == "cispo" else None,
+                SHIFT_LOGITS=passive(logits),
                 **kwargs,
             )
-
-        dlogits[:, -1, :] = 0
+        if inplace:
+            dlogits = logits.detach().copy_(dlogits)
         # Return gradients for all forward inputs: dlogits + 21 None for non-differentiable params
         return (
             dlogits,
