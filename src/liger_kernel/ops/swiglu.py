@@ -306,33 +306,9 @@ def _swiglu_fused_gate_up_forward_kernel(
     tl.store(c_ptr + col_offsets, c.to(up.dtype), mask=mask)
 
 
-@triton.jit
-def _swiglu_fused_gate_up_backward_kernel(
-    dc_ptr, y_ptr, dy_ptr, in_stride, out_stride, ffn_size: tl.constexpr, BLOCK_SIZE: tl.constexpr
-):
-    program_id = tl.program_id(0).to(tl.int64)
-
-    dc_ptr += program_id * out_stride
-    y_ptr += program_id * in_stride
-    dy_ptr += program_id * in_stride
-
-    col_offsets = tl.arange(0, BLOCK_SIZE)
-    mask = col_offsets < ffn_size
-
-    dc = tl.load(dc_ptr + col_offsets, mask=mask, other=0)
-    gate = tl.load(y_ptr + col_offsets, mask=mask, other=0).to(tl.float32)
-    up = tl.load(y_ptr + ffn_size + col_offsets, mask=mask, other=0)
-
-    # Recompute silu from saved input. When dy_ptr aliases y_ptr (in_place=True), all
-    # loads precede all stores and each program owns one row, so aliasing is safe here.
-    # Caller-level safety is enforced in swiglu_fused_gate_up_backward.
-    sig = tl.sigmoid(gate)
-    silu_gate = gate * sig
-    d_gate = dc * (silu_gate * (1 - sig) + sig) * up
-    d_up = dc * silu_gate
-
-    tl.store(dy_ptr + col_offsets, d_gate, mask=mask)
-    tl.store(dy_ptr + ffn_size + col_offsets, d_up, mask=mask)
+_swiglu_fused_gate_up_vjp = vtc.autodiff(
+    _swiglu_fused_gate_up_forward_kernel, fast_math=True, zeroed_grad_args=("y_ptr",)
+)
 
 
 def swiglu_fused_gate_up_forward(y):
@@ -375,20 +351,19 @@ def swiglu_fused_gate_up_backward(y, dc, in_place=False):
     y = y.view(-1, fused_size)
     dc = dc.view(-1, ffn_size)
     n_rows = dc.shape[0]
-    dy = y if in_place else torch.empty_like(y)
-
+    dy = torch.zeros_like(y)
     BLOCK_SIZE, num_warps = calculate_settings(ffn_size)
-    _swiglu_fused_gate_up_backward_kernel[(n_rows,)](
-        dc,
-        y,
-        dy,
+    _swiglu_fused_gate_up_vjp[(n_rows,)](
+        vtc.Duplicated(y, dy),
+        vtc.DuplicatedNoNeed.from_seed(dc),
         y.stride(-2),
         dc.stride(-2),
         ffn_size=ffn_size,
         BLOCK_SIZE=BLOCK_SIZE,
         num_warps=num_warps,
     )
-    return dy
+    # VTC requires disjoint primal and gradient storage during the launch.
+    return y.copy_(dy) if in_place else dy
 
 
 class LigerFusedGateUpSiLUMulFunction(torch.autograd.Function):
@@ -411,10 +386,9 @@ class LigerFusedGateUpSiLUMulFunction(torch.autograd.Function):
     @staticmethod
     @ensure_contiguous
     def backward(ctx, dc):
-        (y,) = ctx.saved_tensors
         if ctx.in_place:
-            # Triton writes bypass autograd's version counter, so a second backward would
-            # silently read gradients instead of activations and produce wrong results.
+            # Check before reading the saved view. The first backward
+            # overwrites its storage and invalidates its version counter.
             if ctx.already_backward:
                 raise RuntimeError(
                     "LigerFusedGateUpSiLUMulFunction(in_place=True) can only run backward "
@@ -422,4 +396,5 @@ class LigerFusedGateUpSiLUMulFunction(torch.autograd.Function):
                     "Use in_place=False for retain_graph=True or double-backward."
                 )
             ctx.already_backward = True
+        (y,) = ctx.saved_tensors
         return swiglu_fused_gate_up_backward(y, dc, ctx.in_place), None
