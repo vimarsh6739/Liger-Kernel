@@ -4,7 +4,7 @@
 #   SonicMoE (https://github.com/linkedin/sonic-moe)
 #   Copyright 2025 Wentao Guo, Mayank Mishra, Xinle Cheng, Ion Stoica, Tri Dao
 #
-# Grouped GEMM kernels and backward kernels are new Triton implementations
+# Grouped GEMM kernels are new Triton implementations
 # inspired by the SonicMoE paper (arXiv:2512.14080), ported to portable Triton
 # (no Hopper-specific WGMMA/TMA) for general GPU support.
 
@@ -330,19 +330,6 @@ def _get_gemm_autotune_configs():
     return configs
 
 
-def _get_dW_autotune_configs():
-    """Configs for backward weight-grad kernels (dW1, dW2): include BLOCK_M sweep."""
-    if _AUTOTUNE_DISABLED:
-        return [triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 32}, num_warps=8, num_stages=2)]
-    return [
-        triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_K": bk}, num_warps=nw, num_stages=2)
-        for bm in [64, 128]
-        for bn in [64, 128]
-        for bk in [16, 32]
-        for nw in [4, 8]
-    ]
-
-
 # ---------------------------------------------------------------------------
 # Forward — fused gather + grouped GEMM + SwiGLU
 # 2D grid: (num_m_tiles, ceil(I/BLOCK_N))
@@ -361,7 +348,6 @@ def _fused_up_proj_swiglu_kernel(
     expert_start_ptr,  # (E+1,) int32
     tile_row_start_ptr,  # (num_m_tiles,) int32 — row_start per M-tile
     tile_expert_ptr,  # (num_m_tiles,) int32 — expert index per M-tile
-    pre_act_ptr,  # (TK, 2*I)  pre-SwiGLU activations [saved for backward]
     post_act_ptr,  # (TK, I)    post-SwiGLU activations
     H_dim: tl.constexpr,
     I_dim: tl.constexpr,
@@ -370,8 +356,6 @@ def _fused_up_proj_swiglu_kernel(
     stride_w_E,
     stride_w_N,
     stride_w_K: tl.constexpr,
-    stride_pre_TK,
-    stride_pre_N: tl.constexpr,
     stride_post_TK,
     stride_post_N: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -415,7 +399,7 @@ def _fused_up_proj_swiglu_kernel(
             mask=row_mask[:, None] & k_mask[None, :],
             other=0.0,
             eviction_policy="evict_first",  # token rows not reused; free L2 for weights
-        )
+        ).to(gate_up_proj_ptr.dtype.element_ty)
 
         w_mask = n_mask[:, None] & k_mask[None, :]
         w_gate_ptrs = (
@@ -439,12 +423,10 @@ def _fused_up_proj_swiglu_kernel(
 
     out_mask = row_mask[:, None] & n_mask[None, :]
 
-    pre_gate_ptrs = pre_act_ptr + row_offs[:, None] * stride_pre_TK + n_idx[None, :] * stride_pre_N
-    pre_up_ptrs = pre_gate_ptrs + I_dim * stride_pre_N
-    tl.store(pre_gate_ptrs, acc_gate.to(pre_act_ptr.dtype.element_ty), mask=out_mask)
-    tl.store(pre_up_ptrs, acc_up.to(pre_act_ptr.dtype.element_ty), mask=out_mask)
-
-    sig_gate = tl.sigmoid(acc_gate)
+    # Bound the exponential for both the primal and its derivative.
+    positive = acc_gate >= 0.0
+    z = tl.exp(tl.where(positive, -acc_gate, acc_gate))
+    sig_gate = tl.where(positive, 1.0, z) / (z + 1.0)
     silu_gate = acc_gate * sig_gate
     a_out = silu_gate * acc_up
 
@@ -512,7 +494,7 @@ def _fused_down_proj_kernel(
 
         a_ptrs = post_act_ptr + row_offs[:, None] * stride_post_TK + k_idx[None, :] * stride_post_I
         # Keep bf16 for dot operands → tensor cores. acc stays fp32.
-        a_tile = tl.load(a_ptrs, mask=row_mask[:, None] & k_mask[None, :], other=0.0)
+        a_tile = tl.load(a_ptrs, mask=row_mask[:, None] & k_mask[None, :], other=0.0).to(down_proj_ptr.dtype.element_ty)
 
         w_ptrs = down_proj_ptr + expert_idx * stride_w_E + n_idx[:, None] * stride_w_H + k_idx[None, :] * stride_w_I
         w_tile = tl.load(
@@ -547,12 +529,12 @@ def _get_token_gather_autotune_configs():
 
 @triton.autotune(
     configs=_get_token_gather_autotune_configs(),
-    key=["H_dim", "K_dim", "w_is_None"],
+    key=["H_dim", "K_dim"],
 )
 @triton.jit
 def _token_gather_weighted_sum_kernel(
     Y_ptr,  # (TK, H)
-    w_ptr,  # (TK,) routing weights, or None when w_is_None=True
+    w_ptr,  # (TK,) routing weights
     s_rev_ptr,  # (TK,) int32 s_reverse_scatter_idx: flat(t,k) → sorted position
     out_ptr,  # (T, H)
     H_dim: tl.constexpr,
@@ -563,10 +545,8 @@ def _token_gather_weighted_sum_kernel(
     stride_out_H: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_K: tl.constexpr,
-    w_is_None: tl.constexpr,  # True → unweighted gather-sum (used for dx backward)
 ):
-    """One CTA per token. Gathers K expert outputs, reduces with routing weights
-    (forward) or without weights (backward dx via _token_broadcast_backward)."""
+    """One CTA per token. Reduce K expert outputs with routing weights."""
     # int64 prevents t * stride_out_T overflow at large T*H (see #1246).
     t = tl.program_id(0).to(tl.int64)
 
@@ -586,384 +566,8 @@ def _token_gather_weighted_sum_kernel(
             y_ptrs = Y_ptr + perm_idx[:, None] * stride_Y_TK + h_idx[None, :] * stride_Y_H
             y_vals = tl.load(y_ptrs, mask=k_mask[:, None] & h_mask[None, :], other=0.0).to(tl.float32)
 
-            if w_is_None:
-                acc += tl.sum(y_vals, axis=0)
-            else:
-                w_vals = tl.load(w_ptr + flat_idx, mask=k_mask, other=0.0).to(tl.float32)
-                acc += tl.sum(y_vals * w_vals[:, None], axis=0)
+            w_vals = tl.load(w_ptr + flat_idx, mask=k_mask, other=0.0).to(tl.float32)
+            acc += tl.sum(y_vals * w_vals[:, None], axis=0)
 
         out_ptrs = out_ptr + t * stride_out_T + h_idx * stride_out_H
         tl.store(out_ptrs, acc.to(out_ptr.dtype.element_ty), mask=h_mask)
-
-
-# ---------------------------------------------------------------------------
-# Backward — fused down-proj backward + SwiGLU backward
-# 2D grid: (num_m_tiles, ceil(I/BLOCK_N))
-# ---------------------------------------------------------------------------
-
-
-@triton.autotune(
-    configs=_get_gemm_autotune_configs(),
-    key=["H_dim", "I_dim"],
-    reset_to_zero=["dS_ptr"],  # autotune runs multiple configs; atomic_add accumulates, so reset between runs
-)
-@triton.jit
-def _moe_bwd_down_proj_kernel(
-    dO_ptr,  # (T, H)   — ∂L/∂O, upstream gradient
-    x_gather_idx_ptr,  # (TK,)    — σ_x: sorted_pos → original token index
-    s_scatter_idx_ptr,  # (TK,)    — σ_s: sorted_pos → flat (t,k) index
-    topk_weights_ptr,  # (TK,)    — s_k: routing weights in flat (t,k) order
-    down_proj_ptr,  # (E, H, I) — W2
-    pre_act_ptr,  # (TK, 2I) — z = [gate, up] saved from forward
-    expert_start_ptr,  # (E+1,)   int32
-    tile_row_start_ptr,  # (num_m_tiles,) int32
-    tile_expert_ptr,  # (num_m_tiles,) int32
-    d_pre_act_ptr,  # (TK, 2I) — output: ∂L/∂z = [dgate, dup]
-    weighted_act_ptr,  # (TK, I)  — output: s_k * y1 (for dW2 kernel)
-    dS_ptr,  # (TK,)    — output: ∂L/∂s_k, indexed by flat (t,k)
-    H_dim: tl.constexpr,
-    I_dim: tl.constexpr,
-    stride_dO_T,
-    stride_dO_H: tl.constexpr,
-    stride_w_E,
-    stride_w_H,
-    stride_w_I: tl.constexpr,
-    stride_pre_TK,
-    stride_pre_N: tl.constexpr,
-    stride_d_pre_TK,
-    stride_d_pre_N: tl.constexpr,
-    stride_wact_TK,
-    stride_wact_I: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    """Grid: (num_m_tiles, ceil(I/BLOCK_N)).
-    Accumulates dA' = dO @ W2^T (dO stays in registers), recomputes y1 from
-    pre_act, applies SwiGLU backward, writes d_pre_act, weighted_act, and dS."""
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
-
-    row_start = tl.load(tile_row_start_ptr + pid_m)
-    # int64 prevents expert_idx * stride_w_E overflow at large E*I*H (see #1246).
-    expert_idx = tl.load(tile_expert_ptr + pid_m).to(tl.int64)
-    n_start = pid_n * BLOCK_N
-    expert_end = tl.load(expert_start_ptr + expert_idx + 1)
-
-    m_offs = tl.arange(0, BLOCK_M)
-    n_offs = tl.arange(0, BLOCK_N)
-    k_offs = tl.arange(0, BLOCK_K)
-
-    # int64 prevents row_offs * stride overflow when TK is large (see #1246).
-    row_offs = (row_start + m_offs).to(tl.int64)
-    row_mask = row_offs < expert_end
-    n_idx = n_start + n_offs
-    n_mask = n_idx < I_dim
-    out_mask = row_mask[:, None] & n_mask[None, :]
-
-    # Hoist per-row routing metadata (constant across H K-loop).
-    # int64 prevents token_idx * stride_T overflow at large T*H (see #1246).
-    token_idx = tl.load(x_gather_idx_ptr + row_offs, mask=row_mask, other=0).to(tl.int64)
-    flat_tk_idx = tl.load(s_scatter_idx_ptr + row_offs, mask=row_mask, other=0)
-    weights = tl.load(topk_weights_ptr + flat_tk_idx, mask=row_mask, other=0.0).to(tl.float32)
-
-    # K-loop: accumulate dA' = dO @ W2^T (unscaled; scale once after loop).
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k in tl.range(0, H_dim, BLOCK_K):
-        k_idx = k + k_offs
-        k_mask = k_idx < H_dim
-
-        dO_ptrs = dO_ptr + token_idx[:, None] * stride_dO_T + k_idx[None, :] * stride_dO_H
-        dO_tile = tl.load(dO_ptrs, mask=row_mask[:, None] & k_mask[None, :], other=0.0)
-
-        w_ptrs = down_proj_ptr + expert_idx * stride_w_E + k_idx[:, None] * stride_w_H + n_idx[None, :] * stride_w_I
-        w_tile = tl.load(w_ptrs, mask=k_mask[:, None] & n_mask[None, :], other=0.0)
-        acc = tl.dot(dO_tile, w_tile, acc=acc)
-
-    # Epilogue: recompute y1 = silu(gate) * up from saved pre_act.
-    # These loads need fp32 for the sigmoid/silu computation.
-    gate_ptrs = pre_act_ptr + row_offs[:, None] * stride_pre_TK + n_idx[None, :] * stride_pre_N
-    up_ptrs = gate_ptrs + I_dim * stride_pre_N
-    gate = tl.load(gate_ptrs, mask=out_mask, other=0.0).to(tl.float32)
-    up = tl.load(up_ptrs, mask=out_mask, other=0.0).to(tl.float32)
-    sig_gate = tl.sigmoid(gate)
-    silu_gate = gate * sig_gate
-    y1 = silu_gate * up  # (BLOCK_M, BLOCK_N)
-
-    # Write weighted_act = s_k * y1 for dW2.
-    wact_ptrs = weighted_act_ptr + row_offs[:, None] * stride_wact_TK + n_idx[None, :] * stride_wact_I
-    tl.store(wact_ptrs, (weights[:, None] * y1).to(weighted_act_ptr.dtype.element_ty), mask=out_mask)
-
-    # dS: ∂L/∂s_k = sum_I((dO @ W2^T) * y1) — accumulate across all N-tiles.
-    # IMPORTANT: use atomic_add, not store — the grid has ceil(I/BLOCK_N) N-tiles per
-    # M-tile, each contributing a partial sum over its I-chunk.  tl.store would
-    # overwrite previous tiles, leaving only the last chunk's contribution.
-    dS_partial = tl.sum(acc * y1, axis=1)
-    tl.atomic_add(dS_ptr + flat_tk_idx, dS_partial, mask=row_mask)
-
-    # Scale once: dA' = s_k * (dO @ W2^T)
-    acc = acc * weights[:, None]
-
-    # SwiGLU backward: dgate = d_silu(gate) * up * dA', dup = silu(gate) * dA'.
-    dgate = acc * (silu_gate * (1.0 - sig_gate) + sig_gate) * up
-    dup = acc * silu_gate
-    dgate_ptrs = d_pre_act_ptr + row_offs[:, None] * stride_d_pre_TK + n_idx[None, :] * stride_d_pre_N
-    dup_ptrs = dgate_ptrs + I_dim * stride_d_pre_N
-    tl.store(dgate_ptrs, dgate.to(d_pre_act_ptr.dtype.element_ty), mask=out_mask)
-    tl.store(dup_ptrs, dup.to(d_pre_act_ptr.dtype.element_ty), mask=out_mask)
-
-
-# ---------------------------------------------------------------------------
-# Backward — dW2 = weighted_act^T @ dout_gathered (per expert, weight grad)
-# Lambda grid: (E * ceil(I/BLOCK_M), ceil(H/BLOCK_N))
-# ---------------------------------------------------------------------------
-
-
-@triton.autotune(
-    configs=_get_dW_autotune_configs(),
-    key=["H_dim", "I_dim"],
-    reset_to_zero=["dW2_ptr"],
-)
-@triton.jit
-def _moe_bwd_dW2_kernel(
-    weighted_act_ptr,  # (TK, I) — s_k * y1 from backward down-proj kernel
-    dout_ptr,  # (T, H)  — upstream gradient (gathered by x_gather_idx)
-    x_gather_idx_ptr,  # (TK,)   — sorted_pos → original token index
-    expert_start_ptr,  # (E+1,)  int32
-    dW2_ptr,  # (E, H, I) — output
-    H_dim: tl.constexpr,
-    I_dim: tl.constexpr,
-    stride_wact_TK,
-    stride_wact_I: tl.constexpr,
-    stride_dout_T,
-    stride_dout_H: tl.constexpr,
-    stride_dW2_E,
-    stride_dW2_H,
-    stride_dW2_I: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    """dW2[e, h, i] += sum_t weighted_act[t, i] * dout[token(t), h] for tokens in e.
-    Grid: (E * ceil(I/BLOCK_M), ceil(H/BLOCK_N)). Early exit for empty experts."""
-    pid0 = tl.program_id(0)
-    pid1 = tl.program_id(1)
-
-    N_M_TILES: tl.constexpr = (I_dim + BLOCK_M - 1) // BLOCK_M
-    # int64 prevents expert_idx * stride_dW_E overflow at large E*I*H (see #1246).
-    expert_idx = (pid0 // N_M_TILES).to(tl.int64)
-    m_tile = pid0 % N_M_TILES
-
-    expert_start = tl.load(expert_start_ptr + expert_idx)
-    expert_end = tl.load(expert_start_ptr + expert_idx + 1)
-    M_e = expert_end - expert_start
-    if M_e == 0:
-        return
-
-    m_start = m_tile * BLOCK_M
-    n_start = pid1 * BLOCK_N
-
-    m_offs = tl.arange(0, BLOCK_M)
-    n_offs = tl.arange(0, BLOCK_N)
-    k_offs = tl.arange(0, BLOCK_K)
-
-    i_idx = m_start + m_offs
-    h_idx = n_start + n_offs
-    i_mask = i_idx < I_dim
-    h_mask = h_idx < H_dim
-
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-
-    for k in tl.range(0, M_e, BLOCK_K):
-        k_idx = k + k_offs
-        k_mask = k_idx < M_e
-        row_offs = (expert_start + k_idx).to(tl.int64)
-
-        wact_ptrs = weighted_act_ptr + row_offs[None, :] * stride_wact_TK + i_idx[:, None] * stride_wact_I
-        wact_tile = tl.load(wact_ptrs, mask=k_mask[None, :] & i_mask[:, None], other=0.0)
-
-        # int64 prevents token_idx * stride_T overflow at large T*H (see #1246).
-        token_idx = tl.load(x_gather_idx_ptr + row_offs, mask=k_mask, other=0).to(tl.int64)
-        dout_ptrs = dout_ptr + token_idx[:, None] * stride_dout_T + h_idx[None, :] * stride_dout_H
-        dout_tile = tl.load(dout_ptrs, mask=k_mask[:, None] & h_mask[None, :], other=0.0)
-
-        acc = tl.dot(wact_tile, dout_tile, acc=acc)
-
-    dW2_ptrs = dW2_ptr + expert_idx * stride_dW2_E + h_idx[None, :] * stride_dW2_H + i_idx[:, None] * stride_dW2_I
-    tl.store(dW2_ptrs, acc.to(dW2_ptr.dtype.element_ty), mask=i_mask[:, None] & h_mask[None, :])
-
-
-# ---------------------------------------------------------------------------
-# Backward — dx_expanded = d_pre_act @ W1^T (grouped GEMM, no atomics)
-# 2D grid: (num_m_tiles, ceil(H/BLOCK_N))
-# ---------------------------------------------------------------------------
-
-
-@triton.autotune(
-    configs=_get_gemm_autotune_configs(),
-    key=["H_dim", "I_dim"],
-)
-@triton.jit
-def _moe_bwd_dX_expanded_kernel(
-    d_pre_act_ptr,  # (TK, 2*I)
-    gate_up_proj_ptr,  # (E, 2*I, H) — W1
-    expert_start_ptr,  # (E+1,) int32
-    tile_row_start_ptr,  # (num_m_tiles,) int32
-    tile_expert_ptr,  # (num_m_tiles,) int32
-    dx_expanded_ptr,  # (TK, H) — output: clean write, indexed by sorted_pos
-    H_dim: tl.constexpr,
-    I_dim: tl.constexpr,
-    stride_d_pre_TK,
-    stride_d_pre_N: tl.constexpr,
-    stride_w_E,
-    stride_w_N,
-    stride_w_K: tl.constexpr,
-    stride_dxe_TK,
-    stride_dxe_H: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    """Grid: (num_m_tiles, ceil(H/BLOCK_N)).
-    dx_expanded[sorted_pos] = d_gate @ W1_gate^T + d_up @ W1_up^T.
-    No atomics — rows are unique per CTA in sorted space.
-
-    NOTE: the gate and up contributions accumulate into SEPARATE fp32 tiles
-    (acc_gate, acc_up), mirroring the forward _fused_up_proj_swiglu_kernel.
-    Folding both dots into one shared accumulator (two tl.dot(..., acc=acc) per
-    loop iteration) miscompiles on some backends (observed on B300/sm_103): one
-    of the two contributions is dropped or corrupted, making dx ~50-64% wrong
-    while leaving the forward, dW1, and dW2 paths correct. Keeping the two
-    accumulators simultaneously live prevents the compiler from reassociating
-    them back into the hazardous single-accumulator recurrence."""
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
-
-    row_start = tl.load(tile_row_start_ptr + pid_m)
-    # int64 prevents expert_idx * stride_w_E overflow at large E*I*H (see #1246).
-    expert_idx = tl.load(tile_expert_ptr + pid_m).to(tl.int64)
-    n_start = pid_n * BLOCK_N
-    expert_end = tl.load(expert_start_ptr + expert_idx + 1)
-
-    m_offs = tl.arange(0, BLOCK_M)
-    n_offs = tl.arange(0, BLOCK_N)
-    k_offs = tl.arange(0, BLOCK_K)
-
-    # int64 prevents row_offs * stride overflow when TK is large (see #1246).
-    row_offs = (row_start + m_offs).to(tl.int64)
-    row_mask = row_offs < expert_end
-    h_idx = n_start + n_offs
-    h_mask = h_idx < H_dim
-
-    acc_gate = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    acc_up = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-
-    for k in tl.range(0, I_dim, BLOCK_K):
-        k_idx = k + k_offs
-        k_mask = k_idx < I_dim
-
-        d_gate_ptrs = d_pre_act_ptr + row_offs[:, None] * stride_d_pre_TK + k_idx[None, :] * stride_d_pre_N
-        d_gate = tl.load(d_gate_ptrs, mask=row_mask[:, None] & k_mask[None, :], other=0.0)
-
-        w_gate_ptrs = (
-            gate_up_proj_ptr + expert_idx * stride_w_E + k_idx[:, None] * stride_w_N + h_idx[None, :] * stride_w_K
-        )
-        w_gate = tl.load(w_gate_ptrs, mask=k_mask[:, None] & h_mask[None, :], other=0.0)
-        acc_gate = tl.dot(d_gate, w_gate, acc=acc_gate)
-
-        d_up_ptrs = d_pre_act_ptr + row_offs[:, None] * stride_d_pre_TK + (I_dim + k_idx)[None, :] * stride_d_pre_N
-        d_up = tl.load(d_up_ptrs, mask=row_mask[:, None] & k_mask[None, :], other=0.0)
-
-        w_up_ptrs = (
-            gate_up_proj_ptr
-            + expert_idx * stride_w_E
-            + (I_dim + k_idx)[:, None] * stride_w_N
-            + h_idx[None, :] * stride_w_K
-        )
-        w_up = tl.load(w_up_ptrs, mask=k_mask[:, None] & h_mask[None, :], other=0.0)
-        acc_up = tl.dot(d_up, w_up, acc=acc_up)
-
-    acc = acc_gate + acc_up
-
-    dxe_ptrs = dx_expanded_ptr + row_offs[:, None] * stride_dxe_TK + h_idx[None, :] * stride_dxe_H
-    tl.store(dxe_ptrs, acc.to(dx_expanded_ptr.dtype.element_ty), mask=row_mask[:, None] & h_mask[None, :])
-
-
-# ---------------------------------------------------------------------------
-# Backward — dW1 = Gathered_X^T @ d_pre_act (per expert, weight grad)
-# Lambda grid: (E * ceil(H/BLOCK_M), ceil(2I/BLOCK_N))
-# ---------------------------------------------------------------------------
-
-
-@triton.autotune(
-    configs=_get_dW_autotune_configs(),
-    key=["H_dim", "I_dim"],
-    reset_to_zero=["dW1_ptr"],
-)
-@triton.jit
-def _moe_bwd_dW1_kernel(
-    x_ptr,  # (T, H)
-    d_pre_act_ptr,  # (TK, 2*I)
-    x_gather_idx_ptr,  # (TK,) int32
-    expert_start_ptr,  # (E+1,) int32
-    dW1_ptr,  # (E, 2*I, H) — output
-    H_dim: tl.constexpr,
-    I_dim: tl.constexpr,
-    stride_x_T,
-    stride_x_H: tl.constexpr,
-    stride_d_pre_TK,
-    stride_d_pre_N: tl.constexpr,
-    stride_dW1_E,
-    stride_dW1_N,
-    stride_dW1_H: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    """dW1[e, n, h] += sum_t X[token(t), h] * d_pre_act[t, n], where n in [0, 2I).
-    Grid: (E * ceil(H/BLOCK_M), ceil(2I/BLOCK_N)). Early exit for empty experts."""
-    pid0 = tl.program_id(0)
-    pid1 = tl.program_id(1)
-
-    N_M_TILES: tl.constexpr = (H_dim + BLOCK_M - 1) // BLOCK_M
-    # int64 prevents expert_idx * stride_dW_E overflow at large E*I*H (see #1246).
-    expert_idx = (pid0 // N_M_TILES).to(tl.int64)
-    m_tile = pid0 % N_M_TILES
-
-    expert_start = tl.load(expert_start_ptr + expert_idx)
-    expert_end = tl.load(expert_start_ptr + expert_idx + 1)
-    M_e = expert_end - expert_start
-    if M_e == 0:
-        return
-
-    m_start = m_tile * BLOCK_M
-    n_start = pid1 * BLOCK_N
-
-    m_offs = tl.arange(0, BLOCK_M)
-    n_offs = tl.arange(0, BLOCK_N)
-    k_offs = tl.arange(0, BLOCK_K)
-
-    h_idx = m_start + m_offs
-    n_idx = n_start + n_offs
-    h_mask = h_idx < H_dim
-    n_mask = n_idx < 2 * I_dim
-
-    acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.float32)
-
-    for k in tl.range(0, M_e, BLOCK_K):
-        k_idx = k + k_offs
-        k_mask = k_idx < M_e
-        row_offs = (expert_start + k_idx).to(tl.int64)
-
-        # int64 prevents token_idx * stride_T overflow at large T*H (see #1246).
-        token_idx = tl.load(x_gather_idx_ptr + row_offs, mask=k_mask, other=0).to(tl.int64)
-        x_ptrs = x_ptr + token_idx[:, None] * stride_x_T + h_idx[None, :] * stride_x_H
-        x_tile = tl.load(x_ptrs, mask=k_mask[:, None] & h_mask[None, :], other=0.0)
-
-        d_pre_ptrs = d_pre_act_ptr + row_offs[:, None] * stride_d_pre_TK + n_idx[None, :] * stride_d_pre_N
-        d_pre_tile = tl.load(d_pre_ptrs, mask=k_mask[:, None] & n_mask[None, :], other=0.0)
-
-        acc = tl.dot(tl.trans(d_pre_tile), x_tile, acc=acc)
-
-    dW1_ptrs = dW1_ptr + expert_idx * stride_dW1_E + n_idx[:, None] * stride_dW1_N + h_idx[None, :] * stride_dW1_H
-    tl.store(dW1_ptrs, acc.to(dW1_ptr.dtype.element_ty), mask=n_mask[:, None] & h_mask[None, :])

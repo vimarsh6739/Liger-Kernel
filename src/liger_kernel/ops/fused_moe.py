@@ -2,18 +2,15 @@
 Fused MoE expert computation via Triton grouped GEMM.
 
 Forward: routing metadata (3 kernels) → fused gather+GEMM+SwiGLU → down-proj → token aggregation
-Backward: memory-efficient — recomputes dA' = dO@W2^T to avoid caching Y (TK×H bytes)
+Backward: differentiate aggregation and both grouped projections with fixed routing indices.
 """
 
 import torch
 import triton
+import vtc
 
 from liger_kernel.ops.fused_moe_kernels import _fused_down_proj_kernel
 from liger_kernel.ops.fused_moe_kernels import _fused_up_proj_swiglu_kernel
-from liger_kernel.ops.fused_moe_kernels import _moe_bwd_down_proj_kernel
-from liger_kernel.ops.fused_moe_kernels import _moe_bwd_dW1_kernel
-from liger_kernel.ops.fused_moe_kernels import _moe_bwd_dW2_kernel
-from liger_kernel.ops.fused_moe_kernels import _moe_bwd_dX_expanded_kernel
 from liger_kernel.ops.fused_moe_kernels import _moe_router_histogram_kernel
 from liger_kernel.ops.fused_moe_kernels import _moe_router_prefix_sum_kernel
 from liger_kernel.ops.fused_moe_kernels import _moe_router_scatter_kernel
@@ -147,7 +144,6 @@ def _token_aggregation(Y, topk_weights_flat, s_reverse_scatter_idx, T, K, H):
         stride_Y_H=Y.stride(1),
         stride_out_T=out.stride(0),
         stride_out_H=out.stride(1),
-        w_is_None=False,
     )
     return out
 
@@ -157,11 +153,62 @@ def _token_aggregation(Y, topk_weights_flat, s_reverse_scatter_idx, T, K, H):
 # ---------------------------------------------------------------------------
 
 
-class LigerFusedMoEFunction(torch.autograd.Function):
-    """Fused grouped GEMM MoE forward + memory-efficient backward.
+class _ExpertReverse:
+    """Let the tuner see raw tensors and reset both gradients between candidates.
 
-    Forward: routing metadata → fused gather+GEMM+SwiGLU → down-proj → token aggregation
-    Backward: avoids caching Y (TK×H) by recomputing dA' = dO@W2^T in backward
+    Each forward kernel takes two active inputs, passive routing indices,
+    and one output, followed by the dimension and stride parameters.
+    """
+
+    def __init__(self, kernel):
+        self.fn = triton.jit(kernel.fn.fn)
+        self.arg_names = ["dx", "dw", *self.fn.arg_names]
+        self.vjp = vtc.autodiff(self.fn, fast_math=True, zeroed_grad_args=tuple(self.fn.arg_names[:2]))
+
+    def run(self, dx, dw, x, w, *routing_and_seed, grid, **options):
+        if callable(grid):
+            grid = grid(options)
+        *routing, seed = routing_and_seed
+        return self.vjp.run(
+            vtc.Duplicated(x, dx),
+            vtc.Duplicated(w, dw),
+            *(vtc.Const(index) for index in routing),
+            vtc.DuplicatedNoNeed.from_seed(seed),
+            grid=grid,
+            **options,
+        )
+
+    def warmup(self, *args, **kwargs):
+        return self.run(*args, warmup=True, **kwargs)
+
+
+def _tune_reverse(kernel, key):
+    configs = kernel.configs
+    if "I_dim" in key:
+        # Reverse GEMMs also hold both dot pullbacks. The 128x64
+        # forward tile can require over 200 KiB of shared memory.
+        configs = [
+            triton.Config({"BLOCK_N": bn, "BLOCK_K": bk}, num_warps=4, num_stages=stages)
+            for bn in (16, 32, 64)
+            for bk in (16, 32)
+            for stages in (1, 2)
+        ]
+        if len(kernel.configs) == 1:
+            configs = configs[:1]
+    return triton.autotune(configs=configs, key=key, reset_to_zero=["dx", "dw"])(_ExpertReverse(kernel))
+
+
+_up_vjp = _tune_reverse(_fused_up_proj_swiglu_kernel, ["H_dim", "I_dim"])
+_down_vjp = _tune_reverse(_fused_down_proj_kernel, ["H_dim", "I_dim"])
+_aggregate_vjp = _tune_reverse(_token_gather_weighted_sum_kernel, ["H_dim", "K_dim"])
+
+
+class LigerFusedMoEFunction(torch.autograd.Function):
+    """Grouped MoE with three VTC pullbacks.
+
+    Cache the post-SwiGLU values and expert outputs. The up-projection
+    VJP recomputes its gate and up values, so we need no pre-activation
+    buffer. Routing decisions remain passive and top-k weights are active.
 
     Troubleshooting:
         If Triton's autotune ``do_bench`` loop OOMs (each config holds its own
@@ -195,7 +242,7 @@ class LigerFusedMoEFunction(torch.autograd.Function):
                 _,
                 expert_start_idx,
                 x_gather_idx,
-                s_scatter_idx,
+                _,
                 s_reverse_scatter_idx,
                 tile_row_start,
                 tile_expert,
@@ -203,7 +250,6 @@ class LigerFusedMoEFunction(torch.autograd.Function):
 
         num_m_tiles = tile_row_start.shape[0]
 
-        pre_act = torch.empty(TK, 2 * intermediate_dim, dtype=x.dtype, device=x.device)
         post_act = torch.empty(TK, intermediate_dim, dtype=x.dtype, device=x.device)
 
         if num_m_tiles > 0:
@@ -214,7 +260,6 @@ class LigerFusedMoEFunction(torch.autograd.Function):
                 expert_start_idx,
                 tile_row_start,
                 tile_expert,
-                pre_act,
                 post_act,
                 H_dim=H,
                 I_dim=intermediate_dim,
@@ -223,8 +268,6 @@ class LigerFusedMoEFunction(torch.autograd.Function):
                 stride_w_E=gate_up_proj.stride(0),
                 stride_w_N=gate_up_proj.stride(1),
                 stride_w_K=gate_up_proj.stride(2),
-                stride_pre_TK=pre_act.stride(0),
-                stride_pre_N=pre_act.stride(1),
                 stride_post_TK=post_act.stride(0),
                 stride_post_N=post_act.stride(1),
                 BLOCK_M=BLOCK_M_TOKEN,
@@ -259,21 +302,19 @@ class LigerFusedMoEFunction(torch.autograd.Function):
             x,
             gate_up_proj,
             down_proj,
-            pre_act,
+            post_act,
+            Y,
             topk_weights_flat,
             expert_start_idx,
             x_gather_idx,
-            s_scatter_idx,
             s_reverse_scatter_idx,
             tile_row_start,
             tile_expert,
         )
         ctx.T = T
         ctx.K = K
-        ctx.E = E
         ctx.H = H
         ctx.intermediate_dim = intermediate_dim
-        ctx.TK = TK
         ctx.num_m_tiles = num_m_tiles
         ctx.mark_non_differentiable(top_k_index)
         ctx.set_materialize_grads(False)
@@ -290,145 +331,83 @@ class LigerFusedMoEFunction(torch.autograd.Function):
             x,
             gate_up_proj,
             down_proj,
-            pre_act,
+            post_act,
+            Y,
             topk_weights_flat,
             expert_start_idx,
             x_gather_idx,
-            s_scatter_idx,
             s_reverse_scatter_idx,
             tile_row_start,
             tile_expert,
         ) = ctx.saved_tensors
 
-        T = ctx.T
-        K = ctx.K
-        E = ctx.E
-        H = ctx.H
-        intermediate_dim = ctx.intermediate_dim
-        TK = ctx.TK
-        num_m_tiles = ctx.num_m_tiles
-
-        # dA' = dO @ W2^T, SwiGLU backward, write d_pre_act and dS
-        d_pre_act = torch.empty(TK, 2 * intermediate_dim, dtype=dO.dtype, device=dO.device)
-        weighted_act = torch.empty(TK, intermediate_dim, dtype=dO.dtype, device=dO.device)
-        dS = torch.zeros(TK, dtype=dO.dtype, device=dO.device)  # zeros: atomic_add in kernel accumulates across N-tiles
+        T, K, H = ctx.T, ctx.K, ctx.H
+        intermediate_dim, num_m_tiles = ctx.intermediate_dim, ctx.num_m_tiles
+        # The expert and output-column tiles all contribute to each input
+        # gradient. Accumulate those contributions in FP32. The kernels cast
+        # the activations back to the weight dtype at the two dot products.
+        dx = torch.zeros_like(x, dtype=torch.float32)
+        dgate = torch.zeros_like(gate_up_proj)
+        ddown = torch.zeros_like(down_proj)
+        dweights = torch.zeros_like(topk_weights_flat)
 
         if num_m_tiles > 0:
-            _moe_bwd_down_proj_kernel[lambda meta: (num_m_tiles, triton.cdiv(intermediate_dim, meta["BLOCK_N"]))](
-                dO,
-                x_gather_idx,
-                s_scatter_idx,
+            dY = torch.zeros_like(Y)
+            dpost = torch.zeros_like(post_act, dtype=torch.float32)
+            _aggregate_vjp[(T,)](
+                dY,
+                dweights,
+                Y,
                 topk_weights_flat,
+                s_reverse_scatter_idx,
+                dO,
+                H_dim=H,
+                K_dim=K,
+                stride_Y_TK=Y.stride(0),
+                stride_Y_H=Y.stride(1),
+                stride_out_T=dO.stride(0),
+                stride_out_H=dO.stride(1),
+            )
+            _down_vjp[lambda meta: (num_m_tiles, triton.cdiv(H, meta["BLOCK_N"]))](
+                dpost,
+                ddown,
+                post_act.float(),
                 down_proj,
-                pre_act,
                 expert_start_idx,
                 tile_row_start,
                 tile_expert,
-                d_pre_act,
-                weighted_act,
-                dS,
+                dY,
                 H_dim=H,
                 I_dim=intermediate_dim,
-                stride_dO_T=dO.stride(0),
-                stride_dO_H=dO.stride(1),
+                stride_post_TK=post_act.stride(0),
+                stride_post_I=post_act.stride(1),
                 stride_w_E=down_proj.stride(0),
                 stride_w_H=down_proj.stride(1),
                 stride_w_I=down_proj.stride(2),
-                stride_pre_TK=pre_act.stride(0),
-                stride_pre_N=pre_act.stride(1),
-                stride_d_pre_TK=d_pre_act.stride(0),
-                stride_d_pre_N=d_pre_act.stride(1),
-                stride_wact_TK=weighted_act.stride(0),
-                stride_wact_I=weighted_act.stride(1),
+                stride_Y_TK=Y.stride(0),
+                stride_Y_H=Y.stride(1),
                 BLOCK_M=BLOCK_M_TOKEN,
             )
-
-        # dW2 = (s_k * y1)^T @ dO_gathered
-        ddown_proj = torch.zeros_like(down_proj)
-        _moe_bwd_dW2_kernel[
-            lambda meta: (
-                E * triton.cdiv(intermediate_dim, meta["BLOCK_M"]),
-                triton.cdiv(H, meta["BLOCK_N"]),
-            )
-        ](
-            weighted_act,
-            dO,
-            x_gather_idx,
-            expert_start_idx,
-            ddown_proj,
-            H_dim=H,
-            I_dim=intermediate_dim,
-            stride_wact_TK=weighted_act.stride(0),
-            stride_wact_I=weighted_act.stride(1),
-            stride_dout_T=dO.stride(0),
-            stride_dout_H=dO.stride(1),
-            stride_dW2_E=ddown_proj.stride(0),
-            stride_dW2_H=ddown_proj.stride(1),
-            stride_dW2_I=ddown_proj.stride(2),
-        )
-
-        # dx_expanded = d_pre_act @ W1^T
-        dx_expanded = torch.empty(TK, H, dtype=dO.dtype, device=dO.device)
-
-        if num_m_tiles > 0:
-            _moe_bwd_dX_expanded_kernel[lambda meta: (num_m_tiles, triton.cdiv(H, meta["BLOCK_N"]))](
-                d_pre_act,
+            _up_vjp[lambda meta: (num_m_tiles, triton.cdiv(intermediate_dim, meta["BLOCK_N"]))](
+                dx,
+                dgate,
+                x.float(),
                 gate_up_proj,
+                x_gather_idx,
                 expert_start_idx,
                 tile_row_start,
                 tile_expert,
-                dx_expanded,
+                dpost,
                 H_dim=H,
                 I_dim=intermediate_dim,
-                stride_d_pre_TK=d_pre_act.stride(0),
-                stride_d_pre_N=d_pre_act.stride(1),
+                stride_x_T=x.stride(0),
+                stride_x_H=x.stride(1),
                 stride_w_E=gate_up_proj.stride(0),
                 stride_w_N=gate_up_proj.stride(1),
                 stride_w_K=gate_up_proj.stride(2),
-                stride_dxe_TK=dx_expanded.stride(0),
-                stride_dxe_H=dx_expanded.stride(1),
+                stride_post_TK=post_act.stride(0),
+                stride_post_N=post_act.stride(1),
                 BLOCK_M=BLOCK_M_TOKEN,
             )
 
-        # dx = unweighted gather-sum of dx_expanded
-        dx = torch.zeros(T, H, dtype=dO.dtype, device=dO.device)
-        if TK > 0:
-            _token_gather_weighted_sum_kernel[(T,)](
-                dx_expanded,
-                dS,  # dummy w_ptr — never loaded when w_is_None=True
-                s_reverse_scatter_idx,
-                dx,
-                H_dim=H,
-                K_dim=K,
-                stride_Y_TK=dx_expanded.stride(0),
-                stride_Y_H=dx_expanded.stride(1),
-                stride_out_T=dx.stride(0),
-                stride_out_H=dx.stride(1),
-                w_is_None=True,
-            )
-
-        # dW1 = X_gathered^T @ d_pre_act
-        dgate_up_proj = torch.zeros_like(gate_up_proj)
-        _moe_bwd_dW1_kernel[
-            lambda meta: (
-                E * triton.cdiv(H, meta["BLOCK_M"]),
-                triton.cdiv(2 * intermediate_dim, meta["BLOCK_N"]),
-            )
-        ](
-            x,
-            d_pre_act,
-            x_gather_idx,
-            expert_start_idx,
-            dgate_up_proj,
-            H_dim=H,
-            I_dim=intermediate_dim,
-            stride_x_T=x.stride(0),
-            stride_x_H=x.stride(1),
-            stride_d_pre_TK=d_pre_act.stride(0),
-            stride_d_pre_N=d_pre_act.stride(1),
-            stride_dW1_E=dgate_up_proj.stride(0),
-            stride_dW1_N=dgate_up_proj.stride(1),
-            stride_dW1_H=dgate_up_proj.stride(2),
-        )
-
-        return dx, dgate_up_proj, ddown_proj, None, dS.view(T, K)
+        return dx.to(x.dtype), dgate, ddown, None, dweights.view(T, K)
