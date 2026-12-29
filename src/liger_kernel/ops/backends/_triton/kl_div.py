@@ -25,11 +25,12 @@ from typing import Tuple
 
 import torch
 import triton
+import vtc
 
 from liger_kernel.backends import Capability
 from liger_kernel.backends import register_op
 from liger_kernel.ops.fused_linear_kl_div import MAX_FUSED_SIZE
-from liger_kernel.ops.fused_linear_kl_div import _kl_div_kernel
+from liger_kernel.ops.fused_linear_kl_div import _kl_div_reverse
 from liger_kernel.ops.fused_linear_kl_div import get_num_warps
 from liger_kernel.ops.kl_div import LigerKLDivLossFunction
 
@@ -79,7 +80,7 @@ def kl_div_triton(
     default_mode="default",
     preference_rank=50,
     notes=(
-        "Per-chunk fused KL primitive (per-row loss + dx written in place into "
+        "Per-chunk fused KL primitive (per-row loss + gradient of "
         "logits). Used by fused_linear_kl_div so the composed op routes through "
         "the dispatcher."
     ),
@@ -97,13 +98,11 @@ def kl_loss_and_grad_triton(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Per-row loss + dL/dlogits for one chunk of the fused-linear KL.
 
-    Triton path: writes dx **in-place into** ``logits_chunk`` (no extra
-    allocation). Callers must rebind the returned ``dx`` — other impls may
-    return a freshly allocated tensor instead.
+    Callers use the returned logits gradient, which has separate storage.
 
     Args:
         logits_chunk: ``(chunk_BT, V)`` student logits in native precision
-            (the GEMM output). Overwritten with dL/dlogits.
+            (the GEMM output).
         target_chunk: ``(chunk_BT, V)`` target probabilities.
         shift_labels: optional ``(chunk_BT,)`` mask; rows whose label equals
             ``ignore_index`` contribute zero loss and zero gradient.
@@ -115,7 +114,7 @@ def kl_loss_and_grad_triton(
 
     Returns:
         ``(loss_rows, dx)`` where ``loss_rows.shape == (chunk_BT,)`` (fp32,
-        already scaled) and ``dx is logits_chunk`` (the in-place write).
+        already scaled) and ``dx`` has the shape and dtype of the logits.
     """
     if mode not in (None, "default"):
         raise ValueError(f"kl_loss_and_grad_triton: only mode='default'; got {mode!r}")
@@ -128,14 +127,15 @@ def kl_loss_and_grad_triton(
     loss_rows = torch.zeros((chunk_n_rows,), dtype=torch.float32, device=logits_chunk.device)
     label_arg = shift_labels if has_label else torch.empty(1, device=logits_chunk.device)
 
-    _kl_div_kernel[(chunk_n_rows,)](
-        X_ptr=logits_chunk,
+    dx = torch.zeros_like(logits_chunk)
+    _kl_div_reverse[(chunk_n_rows,)](
+        X_ptr=vtc.Duplicated(logits_chunk, dx),
         X_stride=logits_chunk.stride(-2),
-        Q_ptr=target_chunk,
+        Q_ptr=vtc.Const(target_chunk),
         Q_stride=target_chunk.stride(-2),
-        loss_ptr=loss_rows,
+        loss_ptr=vtc.Duplicated(loss_rows, torch.ones_like(loss_rows)),
         loss_stride=loss_rows.stride(0),
-        label_ptr=label_arg,  # dummy ptr if no label
+        label_ptr=vtc.Const(label_arg),  # dummy ptr if no label
         ignore_index=ignore_index,
         n_cols=V,
         temperature=temperature,
@@ -145,4 +145,4 @@ def kl_loss_and_grad_triton(
         HAS_LABEL=has_label,
         num_warps=get_num_warps(BLOCK_SIZE),
     )
-    return loss_rows, logits_chunk
+    return loss_rows, dx

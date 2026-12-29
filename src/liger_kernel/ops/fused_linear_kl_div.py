@@ -4,6 +4,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from packaging.version import Version
 
@@ -49,7 +50,7 @@ def _exp_excess(d):
 
 @triton.jit
 def _kl_div_kernel(
-    X_ptr,  # [BT, V] student logits (x @ W^T), overwritten in place with dL/dlogits
+    X_ptr,  # [BT, V] student logits (x @ W^T)
     X_stride,
     Q_ptr,  # [BT, V] target probabilities
     Q_stride,
@@ -57,7 +58,7 @@ def _kl_div_kernel(
     loss_stride,
     label_ptr,
     ignore_index: tl.constexpr,
-    n_cols,
+    n_cols: tl.constexpr,
     temperature,
     eps,
     scale,  # pre-computed reduction scale fused into loss and gradients
@@ -73,9 +74,6 @@ def _kl_div_kernel(
     if HAS_LABEL:
         label = tl.load(label_ptr)
         if label == ignore_index:
-            for i in range(0, n_cols, BLOCK_SIZE):
-                offsets = i + tl.arange(0, BLOCK_SIZE)
-                tl.store(X_ptr + offsets, 0.0, mask=offsets < n_cols)
             return
 
     # Everything below runs on fp32 values upcast from X on load (registers),
@@ -91,11 +89,10 @@ def _kl_div_kernel(
         m = tl.maximum(m, tl.max(x, axis=0))
 
     # Pass 2: softmax denominator and target mass. The max entries (x == m, exp(x - m) == 1) are summed apart, so
-    # log(s) keeps the others' mass when it is far below 1 (arXiv 2610.31642, Eq. 5) and for the argmax correction.
+    # log(s) keeps the others' mass when it is far below 1 (arXiv 2610.31642, Eq. 5).
     a2 = 0.0
     a2_64 = tl.zeros((), dtype=tl.float64)
     n_max = 0.0
-    a2_others = 0.0
     s_others = 0.0
     q_gap = 0.0
     off_support = 0.0
@@ -108,9 +105,10 @@ def _kl_div_kernel(
         q = tl.load(Q_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
         is_max = x == m
         a2 += tl.sum(q, axis=0)
-        n_max += tl.sum(is_max.to(tl.float32), axis=0)
+        # Preserve the derivative of each tied maximum. Counting with a
+        # boolean discards those contributions in the log(s) branch.
+        n_max += tl.sum(tl.where(is_max, tl.exp(x - m), 0.0), axis=0)
         s_others += tl.sum(tl.where(is_max, 0.0, tl.exp(x - m)), axis=0)
-        a2_others += tl.sum(tl.where(is_max, 0.0, q), axis=0)
         a2_64 += tl.sum(q.to(tl.float64), axis=0)
         q_gap += tl.sum(tl.where(q > 0.0, q * (tl.log(q) - (x - m)), 0.0), axis=0)
         off_support += tl.sum(tl.where(mask & (q == 0.0), tl.exp(x - m), 0.0), axis=0)
@@ -120,36 +118,28 @@ def _kl_div_kernel(
     log_s = tl.where(n_max == 1.0, log1p(s_others), tl.log(s))
     mean_gap = q_gap / a2
 
-    # At a dominant argmax, q - softmax * a2 cancels to 0 once softmax rounds to 1 (arXiv 2610.31642). The gradient
-    # sums to 0, so take it as minus the sum over the other entries, which don't cancel. Below softmax 1/2 (s >= 2,
-    # which includes ties) nothing collapses and this would only pull the others' rounding error into the argmax.
-    d_argmax = scale * (a2_others - a2 * s_others / s) / temperature
     loss = 0.0
     gap_excess = 0.0
     centered = 0.0
     max_gap = 0.0
 
     # Pass 3: KL(Q || P) = sum(Q * (log(max(Q, eps)) - log P)) from the centered log P, so a common offset of the logits
-    # never enters as two large terms that cancel; 0 * log 0 is 0 through the eps clamp. Gradient w.r.t. the logits,
-    # stored in place over X. Backprop
-    # through log-softmax with g = dL/dY = -Q * scale:
-    #   dL/dlogits = (g - softmax(x/T) * sum(g)) / T = -scale * (Q - softmax * a2) / T
+    # never enters as two large terms that cancel.
     for i in range(0, n_cols, BLOCK_SIZE):
         offsets = i + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_cols
         x = tl.load(X_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
         x = tl.where(mask, x / temperature, float("-inf"))
         q = tl.load(Q_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-        loss += tl.sum(tl.where(mask, q * (tl.log(tl.maximum(q, eps)) - ((x - m) - log_s)), 0.0), axis=0)
+        # At a unique maximum x - m is identically zero. Make this
+        # explicit so the adjoint never subtracts two rounded unit masses.
+        centered_x = tl.where((n_max == 1.0) & (x == m), 0.0, x - m)
+        loss += tl.sum(tl.where(mask, q * (tl.log(tl.maximum(q, eps)) - (centered_x - log_s)), 0.0), axis=0)
         gap = tl.where(q > 0.0, (tl.log(q) - (x - m)) - mean_gap, 0.0)
         max_gap = tl.maximum(max_gap, tl.max(tl.abs(gap), axis=0))
         gap = tl.minimum(tl.maximum(gap, -0.5), 0.5)
         gap_excess += tl.sum(tl.where(q > 0.0, q * _exp_excess(gap), 0.0), axis=0)
         centered += tl.sum(tl.where(q > 0.0, q * expm1(-gap), 0.0), axis=0)
-        softmax = tl.exp(x - m) / s
-        d = -scale * (q - softmax * a2) / temperature
-        d = tl.where((x == m) & (s < 2.0), d_argmax, d)
-        tl.store(X_ptr + offsets, d, mask=mask)
 
     # Near the target, the sum above is a small KL left over from O(1) terms. There, with gap = log Q - log P centered
     # under Q, KL = a2 log a2 + sum Q (e^-gap - 1 + gap) + a2 (log1p(B) - B) + a2 log1p(R) for B = sum Q expm1(-gap) / a2
@@ -161,6 +151,9 @@ def _kl_div_kernel(
         r = off_support * tl.exp(mean_gap) / (a2 * (1.0 + b))
         loss = a2 * log_a2 + gap_excess + a2 * (log1p(b) - b) + a2 * log1p(r) + clamped
     tl.store(loss_ptr, loss * scale)
+
+
+_kl_div_reverse = vtc.autodiff(_kl_div_kernel, fast_math=True, zeroed_grad_args=("X_ptr",))
 
 
 def fused_linear_kl_div_forward(
@@ -224,17 +217,11 @@ def fused_linear_kl_div_forward(
         input_chunk = student_input[start_idx:end_idx]
         target_chunk = target[start_idx:end_idx]
 
-        # shape: chunk_size x V. The GEMM output keeps its native precision in
-        # HBM; the FP32 upcast, temperature scaling, log-softmax and the
-        # log-softmax backward all happen inside the kl_loss_and_grad primitive
-        # in registers, so this is the only chunk-sized transient and the
-        # primitive overwrites it in place with the gradient w.r.t. the logits.
+        # Keep the native GEMM output and its VJP in separate chunk-sized
+        # buffers. Temperature scaling and log-softmax stay inside the kernel.
         logits_chunk = input_chunk @ student_weight.t()
 
-        # Dispatch the per-chunk loss + dL/dlogits so new KL backends are picked
-        # up automatically. The Triton primitive writes dx in place into
-        # logits_chunk; other impls may return a fresh tensor, so rebind either
-        # way.
+        # Rebind the result so the projection consumes the returned gradient.
         chunk_labels = shift_labels[start_idx:end_idx] if has_label else None
         loss_rows, logits_chunk = dispatch(
             "kl_loss_and_grad",
@@ -358,8 +345,8 @@ class LigerFusedLinearKLDivFunction(torch.autograd.Function):
 
     The Triton kernel consumes the native-precision GEMM output directly: the FP32
     upcast, temperature scaling, log-softmax, the KL loss and the log-softmax
-    backward all happen inside the kernel on values in registers, and the logits
-    buffer is overwritten in place with the gradient w.r.t. the logits.
+    backward all happen inside the kernel. The logits gradient occupies a
+    separate chunk-sized buffer.
     """
 
     @staticmethod

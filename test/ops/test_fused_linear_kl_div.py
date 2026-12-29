@@ -105,8 +105,7 @@ def test_kl_loss_and_grad_correctness(backend, shape, dtype, with_labels):
     scale = 1.0 / BT  # batchmean-style
     tols = _TOLERANCES[dtype]
 
-    # The primitive overwrites its logits input in place with dx, so clone for
-    # the reference before dispatching.
+    # Some backends can reuse the logits buffer for dx.
     logits_ref = logits.clone()
 
     loss_rows, dx = dispatch(
@@ -166,3 +165,14 @@ def test_fused_linear_kl_default_path_dispatches_inner_kl(monkeypatch):
     flkl_ops.LigerFusedLinearKLDivFunction.apply(student_input, student_weight, target).backward()
 
     assert observed_ops, "fused_linear_kl_div must dispatch its inner kernel as 'kl_loss_and_grad'"
+
+
+def test_kl_loss_and_grad_tied_maxima():
+    logits = torch.tensor([[2.0, 2.0, -1.0], [0.0, 0.0, 0.0]], device="cuda")
+    q = torch.tensor([[0.1, 0.3, 0.6], [0.5, 0.2, 0.3]], device="cuda")
+    reference = logits.double().requires_grad_(True)
+    kl = torch.nn.functional.kl_div(reference.log_softmax(-1), q.double(), reduction="none")
+    grad = torch.autograd.grad(kl.sum(), reference)[0]
+    loss, dx = dispatch("kl_loss_and_grad", logits, q, None, -100, 1.0, 1e-10, 1.0, backend="nvidia-triton")
+    torch.testing.assert_close(loss, kl.sum(-1).float())
+    torch.testing.assert_close(dx, grad.float(), atol=1e-6, rtol=1e-5)
