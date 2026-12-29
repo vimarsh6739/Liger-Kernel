@@ -754,7 +754,7 @@ def fused_neighborhood_attention_forward(
         return_lse: Whether to return log-sum-exp values
 
     Returns:
-        Tuple of (output tensor, softmax parameters for backward)
+        Output, attention weights, saved softmax tensor and launch parameters.
     """
     batch_size, num_heads, seq_len, head_dim = query.shape
 
@@ -856,17 +856,18 @@ def fused_neighborhood_attention_forward(
         raise NotImplementedError("return_lse=True is not supported yet.")
 
     softmax_params = (BLOCK_SIZE_softmax, num_warps_softmax, multi_block_launch)
-    return output, attn_weights, softmax_params
+    saved = qk_reshaped
+    return output, attn_weights, saved, softmax_params
 
 
 class LigerFusedNeighborhoodAttentionFunction(torch.autograd.Function):
     @staticmethod
     @ensure_contiguous
     def forward(ctx, query, key, value, kernel_size=7, dilation=1, scale=None):
-        output, attn_weights, softmax_params = fused_neighborhood_attention_forward(
+        output, attn_weights, saved, softmax_params = fused_neighborhood_attention_forward(
             query, key, value, kernel_size, dilation, scale
         )
-        ctx.save_for_backward(query, key, value, attn_weights)
+        ctx.save_for_backward(query, key, value, attn_weights, saved)
         ctx.kernel_size = kernel_size
         ctx.dilation = dilation
         ctx.scale = scale
@@ -876,7 +877,7 @@ class LigerFusedNeighborhoodAttentionFunction(torch.autograd.Function):
     @staticmethod
     @ensure_contiguous
     def backward(ctx, grad_output):
-        query, key, value, attn_weights = ctx.saved_tensors
+        query, key, value, attn_weights, saved = ctx.saved_tensors
         BLOCK_SIZE_softmax, num_warps_softmax, multi_block_launch = ctx.softmax_params
 
         batch_size, num_heads, seq_len, head_dim = query.shape
@@ -926,10 +927,9 @@ class LigerFusedNeighborhoodAttentionFunction(torch.autograd.Function):
         )
 
         grad_attn_reshaped = grad_attn_weights.view(batch_size * num_heads * seq_len, seq_len)
-        attn_reshaped = attn_weights.view(batch_size * num_heads * seq_len, seq_len)
 
         grad_qk_reshaped = _softmax_backward(
-            grad_attn_reshaped, attn_reshaped, BLOCK_SIZE_softmax, num_warps_softmax, multi_block_launch
+            grad_attn_reshaped, saved, BLOCK_SIZE_softmax, num_warps_softmax, multi_block_launch
         )
         grad_qk_scores = grad_qk_reshaped.view(batch_size, num_heads, seq_len, seq_len)
 
