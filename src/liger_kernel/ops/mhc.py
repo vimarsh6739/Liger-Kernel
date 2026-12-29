@@ -1055,117 +1055,7 @@ def _mhc_post_res_fwd_kernel(
     )
 
 
-@triton.jit
-def _mhc_post_res_bwd_kernel(
-    x_ptr,
-    f_ptr,
-    hpost_ptr,
-    hres_ptr,
-    grad_out_ptr,
-    grad_x_ptr,
-    grad_f_ptr,
-    grad_hpost_ptr,
-    grad_hres_ptr,
-    N: tl.constexpr,
-    HC: tl.constexpr,
-    C: tl.constexpr,
-    stride_xn: tl.constexpr,
-    stride_xh: tl.constexpr,
-    stride_xc: tl.constexpr,
-    stride_fn: tl.constexpr,
-    stride_fc: tl.constexpr,
-    stride_hpn: tl.constexpr,
-    stride_hph: tl.constexpr,
-    stride_hrn: tl.constexpr,
-    stride_hri: tl.constexpr,
-    stride_hrj: tl.constexpr,
-    stride_gon: tl.constexpr,
-    stride_goh: tl.constexpr,
-    stride_goc: tl.constexpr,
-    stride_gxn: tl.constexpr,
-    stride_gxh: tl.constexpr,
-    stride_gxc: tl.constexpr,
-    stride_gfn: tl.constexpr,
-    stride_gfc: tl.constexpr,
-    stride_ghpn: tl.constexpr,
-    stride_ghph: tl.constexpr,
-    stride_ghrn: tl.constexpr,
-    stride_ghri: tl.constexpr,
-    stride_ghrj: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-):
-    pid_n = tl.program_id(0).to(tl.int64)
-    pid_c = tl.program_id(1)
-
-    n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
-
-    f = tl.load(
-        f_ptr + n_offs[:, None] * stride_fn + c_offs[None, :] * stride_fc,
-        mask=(n_offs[:, None] < N) & (c_offs[None, :] < C),
-        other=0.0,
-    ).to(tl.float32)
-
-    o2 = tl.arange(0, HC)[:, None]  # [HC,1]
-    hpost = tl.load(
-        hpost_ptr + n_offs[None, :] * stride_hpn + o2 * stride_hph,
-        mask=(n_offs[None, :] < N),
-        other=0.0,
-    ).to(tl.float32)  # [HC, BN]
-
-    o3 = tl.arange(0, HC)[:, None, None]
-    n3 = n_offs[None, :, None]
-    c3 = c_offs[None, None, :]
-    go = tl.load(
-        grad_out_ptr + n3 * stride_gon + o3 * stride_goh + c3 * stride_goc,
-        mask=(n3 < N) & (c3 < C),
-        other=0.0,
-    ).to(tl.float32)  # [HC, BN, BC]
-
-    # grad_f: sum_o go[o] * hpost[o]
-    gf = tl.sum(go * hpost[:, :, None], axis=0)
-    tl.store(
-        grad_f_ptr + n_offs[:, None] * stride_gfn + c_offs[None, :] * stride_gfc,
-        gf,
-        mask=(n_offs[:, None] < N) & (c_offs[None, :] < C),
-    )
-
-    # grad_hpost: dot(go[o], f) over C  (atomic over C blocks)
-    part_hpost = tl.sum(go * f[None, :, :], axis=2)  # [HC, BN]
-    tl.atomic_add(
-        grad_hpost_ptr + n_offs[None, :] * stride_ghpn + o2 * stride_ghph,
-        part_hpost,
-        mask=(n_offs[None, :] < N),
-    )
-
-    # grad_x: hres^T @ go  (in-stream i gets sum_o hres[o,i] * go[o])
-    for i in tl.static_range(0, HC):
-        w = tl.load(
-            hres_ptr + n_offs[None, :] * stride_hrn + o2 * stride_hri + i * stride_hrj,
-            mask=(n_offs[None, :] < N),
-            other=0.0,
-        ).to(tl.float32)  # [HC, BN]
-        gx = tl.sum(go * w[:, :, None], axis=0)  # [BN, BC]
-        tl.store(
-            grad_x_ptr + n_offs[:, None] * stride_gxn + i * stride_gxh + c_offs[None, :] * stride_gxc,
-            gx,
-            mask=(n_offs[:, None] < N) & (c_offs[None, :] < C),
-        )
-
-    # grad_hres[o,i]: dot(go[o], x[i]) over C (atomic)
-    for i in tl.static_range(0, HC):
-        xi = tl.load(
-            x_ptr + n_offs[:, None] * stride_xn + i * stride_xh + c_offs[None, :] * stride_xc,
-            mask=(n_offs[:, None] < N) & (c_offs[None, :] < C),
-            other=0.0,
-        ).to(tl.float32)
-        part_hres = tl.sum(go * xi[None, :, :], axis=2)  # [HC, BN]
-        tl.atomic_add(
-            grad_hres_ptr + n_offs[None, :] * stride_ghrn + o2 * stride_ghri + i * stride_ghrj,
-            part_hres,
-            mask=(n_offs[None, :] < N),
-        )
+_mhc_post_res_vjp = vtc.autodiff(_mhc_post_res_fwd_kernel, fast_math=True, zeroed_grad_args=("x_ptr", "f_ptr"))
 
 
 def mhc_post_res_fwd(
@@ -1251,9 +1141,13 @@ def mhc_post_res_bwd(
     assert grad_out.shape == (N, HC, C)
 
     if out_grad_x is None:
-        out_grad_x = torch.empty_like(x, dtype=torch.float32)
+        out_grad_x = torch.zeros_like(x, dtype=torch.float32)
+    else:
+        out_grad_x.zero_()
     if out_grad_f is None:
-        out_grad_f = torch.empty_like(f_out, dtype=torch.float32)
+        out_grad_f = torch.zeros_like(f_out, dtype=torch.float32)
+    else:
+        out_grad_f.zero_()
     if out_grad_hpost is None:
         out_grad_hpost = torch.zeros((N, HC), device=x.device, dtype=torch.float32)
     if out_grad_hres is None:
@@ -1262,16 +1156,14 @@ def mhc_post_res_bwd(
     block_n, block_c, num_warps, num_stages = _post_res_meta(C, block_n, block_c, num_warps, num_stages)
 
     grid = (triton.cdiv(N, block_n), triton.cdiv(C, block_c))
-    _mhc_post_res_bwd_kernel[grid](
-        x,
-        f_out,
-        h_post,
-        h_res,
-        grad_out,
-        out_grad_x,
-        out_grad_f,
-        out_grad_hpost,
-        out_grad_hres,
+    # X and the branch output were assigned in the original backward.
+    # Coefficient buffers accumulate across channel tiles and may be prefilled.
+    _mhc_post_res_vjp[grid](
+        vtc.Duplicated(x.to(out_grad_x.dtype), out_grad_x),
+        vtc.Duplicated(f_out.to(out_grad_f.dtype), out_grad_f),
+        vtc.Duplicated(h_post.to(out_grad_hpost.dtype), out_grad_hpost),
+        vtc.Duplicated(h_res.to(out_grad_hres.dtype), out_grad_hres),
+        vtc.DuplicatedNoNeed.from_seed(grad_out),
         N=N,
         HC=HC,
         C=C,
@@ -1285,19 +1177,9 @@ def mhc_post_res_bwd(
         stride_hrn=h_res.stride(0),
         stride_hri=h_res.stride(1),
         stride_hrj=h_res.stride(2),
-        stride_gon=grad_out.stride(0),
-        stride_goh=grad_out.stride(1),
-        stride_goc=grad_out.stride(2),
-        stride_gxn=out_grad_x.stride(0),
-        stride_gxh=out_grad_x.stride(1),
-        stride_gxc=out_grad_x.stride(2),
-        stride_gfn=out_grad_f.stride(0),
-        stride_gfc=out_grad_f.stride(1),
-        stride_ghpn=out_grad_hpost.stride(0),
-        stride_ghph=out_grad_hpost.stride(1),
-        stride_ghrn=out_grad_hres.stride(0),
-        stride_ghri=out_grad_hres.stride(1),
-        stride_ghrj=out_grad_hres.stride(2),
+        stride_on=grad_out.stride(0),
+        stride_oh=grad_out.stride(1),
+        stride_oc=grad_out.stride(2),
         BLOCK_N=block_n,
         BLOCK_C=block_c,
         num_warps=num_warps,
