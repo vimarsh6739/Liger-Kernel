@@ -50,14 +50,29 @@ SLEEP_SECONDS = 0.1
     ],
 )
 def test_correctness(bsz, seq_len, hidden_size, intermediate_size, dtype, atol, rtol):
-    # For NPU + bfloat16: use quack's distance-based comparison method
-    # For GPU + bfloat16: use direct comparison
-    # For float32: use direct comparison
-    if dtype == torch.bfloat16 and device == "npu":
+    # Rounding an individual gate gradient to an adjacent BF16 value
+    # can change a near-zero entry of the following large GEMM. Use the
+    # existing high-precision comparison for BF16 on GPU as well as NPU.
+    if dtype == torch.bfloat16:
         _test_correctness_quack_method(bsz, seq_len, hidden_size, intermediate_size)
     else:
-        # For GPU + bfloat16 or float32, use direct comparison
         _test_correctness_direct(bsz, seq_len, hidden_size, intermediate_size, dtype, atol, rtol)
+
+
+def test_bf16_gate_gradient_rounding():
+    # Gate values at which the factored and expanded derivatives round
+    # differently. Validate the pullback against an independent FP64 GELU.
+    a = torch.tensor([[-0.88671875, -0.75390625]], device=device, dtype=torch.bfloat16, requires_grad=True)
+    b = torch.tensor([[-1.4921875, 36.0]], device=device, dtype=torch.bfloat16, requires_grad=True)
+    seed = torch.tensor([[-1.2734375, -19.0]], device=device, dtype=torch.bfloat16)
+    out = LigerGELUMulFunction.apply(a, b)
+    da, db = torch.autograd.grad(out, (a, b), seed)
+    x = a.detach().double().requires_grad_()
+    gelu = torch.nn.functional.gelu(x, approximate="tanh")
+    # As in the public forward, the pointwise multiply is in BF16.
+    (expected_da,) = torch.autograd.grad(gelu, (x,), (seed * b).double())
+    torch.testing.assert_close(da.double(), expected_da, rtol=0.004, atol=1e-7)
+    torch.testing.assert_close(db, seed * gelu.bfloat16())
 
 
 def _test_correctness_quack_method(bsz, seq_len, hidden_size, intermediate_size):
@@ -164,7 +179,7 @@ def _test_correctness_quack_method(bsz, seq_len, hidden_size, intermediate_size)
 
 
 def _test_correctness_direct(bsz, seq_len, hidden_size, intermediate_size, dtype, atol, rtol):
-    """Test using direct comparison (for GPU + bfloat16 or float32)."""
+    """Test using direct comparison for float32."""
     _input = torch.randn(bsz, seq_len, hidden_size, device=device, dtype=dtype)
 
     x1 = _input.clone().requires_grad_(True)
