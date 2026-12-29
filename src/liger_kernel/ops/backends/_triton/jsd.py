@@ -23,11 +23,12 @@ from typing import Optional
 from typing import Tuple
 
 import torch
+import vtc
 
 from liger_kernel.backends import Capability
 from liger_kernel.backends import register_op
 from liger_kernel.ops.jsd import LigerJSDFunction
-from liger_kernel.ops.jsd import _jsd_kernel
+from liger_kernel.ops.jsd import _jsd_reverse
 
 _TRITON_JSD_TOLERANCES = {
     torch.float16: {"atol_fwd": 5e-3, "atol_bwd": 5e-3, "rtol_fwd": 1e-3, "rtol_bwd": 1e-3},
@@ -130,18 +131,18 @@ def jsd_loss_and_grad_triton(
     has_label = shift_labels is not None
 
     loss = torch.zeros((BT, V), dtype=torch.float32, device=student_prob.device)
-    label_arg = shift_labels if has_label else torch.empty(1, device=student_prob.device)
+    dx = torch.zeros_like(student_prob)
 
-    _jsd_kernel[(BT,)](
-        X_ptr=student_prob,
+    # Compute the loss and the unit-seeded gradient together. Keep the
+    # primal disjoint during AD, then honor the dispatcher's in-place API.
+    _jsd_reverse[(BT,)](
+        X_ptr=vtc.Duplicated(student_prob, dx),
         X_stride=student_prob.stride(-2),
-        Y_ptr=teacher_prob,
+        Y_ptr=vtc.Const(teacher_prob),
         Y_stride=teacher_prob.stride(-2),
-        loss_ptr=loss,
+        loss_ptr=vtc.Duplicated(loss, torch.ones_like(loss)),
         loss_stride=loss.stride(-2),
-        dX_ptr=student_prob,  # write in place
-        dX_stride=student_prob.stride(-2),
-        label_ptr=label_arg,
+        label_ptr=vtc.Const(shift_labels) if has_label else None,
         beta=beta,
         # Triton kernel expects n_non_ignore as int; helper API takes float
         # for cross-impl portability (cuTile uses 1/n in fp32 internally).
@@ -151,4 +152,4 @@ def jsd_loss_and_grad_triton(
         BLOCK_SIZE=BLOCK_SIZE,
         HAS_LABEL=has_label,
     )
-    return loss, student_prob
+    return loss, student_prob.copy_(dx)

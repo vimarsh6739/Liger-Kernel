@@ -3,6 +3,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 # Trigger declaration of the ``jsd_loss_and_grad`` op location so the
 # dispatcher knows where to discover the Triton + CuTe DSL impls.
@@ -21,53 +22,41 @@ def _jsd_kernel(
     Y_stride,
     loss_ptr,
     loss_stride,
-    dX_ptr,
-    dX_stride,
     label_ptr,
     beta: tl.constexpr,
     n_non_ignore: int,
     ignore_index: tl.constexpr,
-    n_cols,
+    n_cols: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     HAS_LABEL: tl.constexpr,
 ):
     # JSD(P || Q) = (KL(P || M) + KL(Q || M)) / 2, M = (1/2) * (P + Q) = (1/2) * (e ^ Y + e ^ X)
     #             = sum(P * log P + Q * log Q - 2 * M * log M) / 2
     #             = sum(e ^ Y * Y + e ^ X * X - 2 * M * log M) / 2
-    # grad_x_i = 0.5 * Q * (X - log_M)
     pid = tl.program_id(0).to(tl.int64)
     X_ptr += pid * X_stride
-    dX_ptr += pid * dX_stride
     Y_ptr += pid * Y_stride
     loss_ptr += pid * loss_stride
-    label_ptr += pid
-
     if HAS_LABEL:
-        label = tl.load(label_ptr)
-        if label == ignore_index:
-            for i in range(0, n_cols, BLOCK_SIZE):
-                offsets = i + tl.arange(0, BLOCK_SIZE)
-                tl.store(dX_ptr + offsets, 0.0, mask=offsets < n_cols)
+        if tl.load(label_ptr + pid) == ignore_index:
             return
 
     for i in range(0, n_cols, BLOCK_SIZE):
         offsets = i + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_cols
-        X = tl.load(X_ptr + offsets, mask=mask, other=float("-inf")).to(tl.float32)
-        Y = tl.load(Y_ptr + offsets, mask=mask, other=float("-inf")).to(tl.float32)
+        X = tl.load(X_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        Y = tl.load(Y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
 
         if beta == 0.0:  # forward KL
             Y_max = tl.max(Y, axis=0)
             Y_shifted = Y - Y_max
             Y_prob = tl.exp(Y_shifted) * tl.exp(Y_max)  # Compensate for the shift
             loss = Y_prob * (Y - X)
-            dX = -Y_prob
         elif beta == 1.0:  # reverse KL
             X_max = tl.max(X, axis=0)
             X_shifted = X - X_max
             X_prob = tl.exp(X_shifted) * tl.exp(X_max)  # Compensate for the shift
             loss = X_prob * (X - Y)
-            dX = loss + X_prob
         else:
             max_val = tl.maximum(X, Y)
             X_shifted = X - max_val
@@ -84,15 +73,15 @@ def _jsd_kernel(
             one_minus_beta_Q = (1 - beta) * Q
 
             loss = beta_P * (Y - log_M) + one_minus_beta_Q * (X - log_M)
-            dX = one_minus_beta_Q * (X - log_M)
 
         # Pre-compute scaling factor
         scale = 1.0 / n_non_ignore
         loss = loss * scale
-        dX = dX * scale
 
         tl.store(loss_ptr + offsets, loss, mask=mask)
-        tl.store(dX_ptr + offsets, dX, mask=mask)
+
+
+_jsd_reverse = vtc.autodiff(_jsd_kernel, fast_math=True, zeroed_grad_args=("X_ptr",))
 
 
 MAX_FUSED_SIZE = 4096 if infer_device() == "xpu" else 65536
