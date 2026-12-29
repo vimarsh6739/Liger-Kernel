@@ -21,12 +21,16 @@ def _triton_qwen2vl_mrope(
     mrope_section_t: tl.constexpr,
     mrope_section_h: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    q_dst=None,
+    k_dst=None,
 ):
     pid = tl.program_id(0).to(tl.int64)
 
     # locate start address
     q_ptr = q_ptr + pid * (n_qh * hd)
+    q_out = q_ptr if q_dst is None else q_dst + pid * (n_qh * hd)
     k_ptr = k_ptr + pid * (n_kh * hd)
+    k_out = k_ptr if k_dst is None else k_dst + pid * (n_kh * hd)
 
     # ####################################################################
     # get the cos(mθ_{i...d/2}) and sin(mθ_{i...d/2}) for token position
@@ -84,17 +88,17 @@ def _triton_qwen2vl_mrope(
 
     # y = [x1, x2] * [cos, cos] + [-x2, x1] * [sin, sin]
     new_q_tile_1 = q_tile_1 * cos_row - q_tile_2 * sin_row
-    tl.store(q_ptr + first_half_q_offsets, new_q_tile_1, mask=first_q_mask)
+    tl.store(q_out + first_half_q_offsets, new_q_tile_1, mask=first_q_mask)
     new_q_tile_2 = q_tile_2 * cos_row + q_tile_1 * sin_row
-    tl.store(q_ptr + second_half_q_offsets, new_q_tile_2, mask=second_q_mask)
+    tl.store(q_out + second_half_q_offsets, new_q_tile_2, mask=second_q_mask)
 
     new_k_tile_1 = k_tile_1 * cos_row - k_tile_2 * sin_row
-    tl.store(k_ptr + first_half_k_offsets, new_k_tile_1, mask=first_k_mask)
+    tl.store(k_out + first_half_k_offsets, new_k_tile_1, mask=first_k_mask)
     new_k_tile_2 = k_tile_2 * cos_row + k_tile_1 * sin_row
-    tl.store(k_ptr + second_half_k_offsets, new_k_tile_2, mask=second_k_mask)
+    tl.store(k_out + second_half_k_offsets, new_k_tile_2, mask=second_k_mask)
 
 
-_qwen2vl_mrope_vjp = vtc.autodiff(_triton_qwen2vl_mrope, fast_math=True)
+_qwen2vl_mrope_vjp = vtc.autodiff(_triton_qwen2vl_mrope, fast_math=True, zeroed_grad_args=("q_ptr", "k_ptr"))
 
 
 def qwen2vl_mrope_forward(q, k, cos, sin, mrope_section):
@@ -155,12 +159,12 @@ def qwen2vl_mrope_backward(dq, dk, cos, sin, mrope_section):
     dq = dq.contiguous()
     dk = dk.contiguous()
 
-    # With fixed frequencies this map is linear in Q and K. Evaluate
-    # its in-place VJP at zero, using private seeds as the input shadows.
-    dq, dk = dq.clone(), dk.clone()
+    # The projection is linear in Q and K. Separate the VJP outputs
+    # so the forward rotations are dead and the seeds remain untouched.
+    grad_q, grad_k = torch.zeros_like(dq), torch.zeros_like(dk)
     _qwen2vl_mrope_vjp[(n_row,)](
-        vtc.Duplicated(torch.zeros_like(dq), dq),
-        vtc.Duplicated(torch.zeros_like(dk), dk),
+        vtc.Duplicated(dq, grad_q),
+        vtc.Duplicated(dk, grad_k),
         vtc.Const(cos),
         vtc.Const(sin),
         seq_len,
@@ -174,8 +178,11 @@ def qwen2vl_mrope_backward(dq, dk, cos, sin, mrope_section):
         mrope_section[0],
         mrope_section[1],
         BLOCK_SIZE=BLOCK_SIZE,
+        num_warps=2 if pad_n_q_head * pad_hd <= 2048 else 4,
+        q_dst=vtc.DuplicatedNoNeed.from_seed(dq),
+        k_dst=vtc.DuplicatedNoNeed.from_seed(dk),
     )
-    return dq.transpose(1, 2), dk.transpose(1, 2)
+    return grad_q.transpose(1, 2), grad_k.transpose(1, 2)
 
 
 class LigerQwen2VLMRopeFunction(torch.autograd.Function):
