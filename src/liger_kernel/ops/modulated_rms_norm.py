@@ -45,9 +45,11 @@ def _modulated_rms_norm_forward_kernel(
     BLOCK_SIZE: tl.constexpr,
     WEIGHT_DTYPE: tl.constexpr = None,
     SCALE_DTYPE: tl.constexpr = None,
+    BLOCK_ROW: tl.constexpr = 1,
 ):
-    row_idx = tl.program_id(0).to(tl.int64)
-    mod_row_idx = row_idx // rows_per_modulation
+    start = tl.program_id(0).to(tl.int64) * BLOCK_ROW
+    row_idx = start + tl.arange(0, BLOCK_ROW)
+    mod_row_idx = start // rows_per_modulation
     col_offsets = tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < n_cols
 
@@ -56,7 +58,7 @@ def _modulated_rms_norm_forward_kernel(
     scale_base = Scale_ptr + mod_row_idx * Scale_row_stride
     rstd_base = RSTD_ptr + row_idx * RSTD_row_stride
 
-    X_row = tl.load(x_base + col_offsets, mask=mask, other=0)
+    X_row = tl.load(x_base[:, None] + col_offsets[None, :], mask=mask[None, :], other=0)
     X_row_dtype = X_row.dtype
     Scale_row = tl.load(scale_base + col_offsets, mask=mask, other=0.0)
     if elementwise_affine:
@@ -81,11 +83,11 @@ def _modulated_rms_norm_forward_kernel(
         eps = tl.cast(eps, tl.float32)
         offset = tl.cast(offset, tl.float32)
 
-    mean_square = tl.sum(X_row * X_row, axis=0) / n_cols
+    mean_square = tl.sum(X_row * X_row, axis=1) / n_cols
     rstd = rsqrt(mean_square + eps)
     tl.store(rstd_base, rstd)
 
-    X_row = X_row * rstd
+    X_row = X_row * rstd[:, None]
 
     if casting_mode == _CASTING_MODE_LLAMA:
         X_row = X_row.to(X_row_dtype)
@@ -108,7 +110,7 @@ def _modulated_rms_norm_forward_kernel(
     if has_shift:
         Y_row = Y_row + Shift_row
 
-    tl.store(y_base + col_offsets, Y_row, mask=mask)
+    tl.store(y_base[:, None] + col_offsets[None, :], Y_row, mask=mask[None, :])
 
 
 _modulated_rms_norm_vjp = vtc.autodiff(
@@ -196,6 +198,7 @@ def modulated_rms_norm_forward(X, W, scale, shift, eps, offset, casting_mode):
         BLOCK_SIZE=BLOCK_SIZE,
         WEIGHT_DTYPE=None,
         SCALE_DTYPE=None,
+        BLOCK_ROW=1,
         num_warps=num_warps,
         **kernel_args,
     )
@@ -216,7 +219,14 @@ def modulated_rms_norm_backward(
     dw = torch.zeros_like(W, dtype=torch.float32) if W is not None else None
     dscale = torch.zeros_like(scale_rows)
     dshift = torch.zeros_like(shift_rows) if shift is not None else None
-    _modulated_rms_norm_vjp[(x.shape[0],)](
+    # Rows in a tile must share the same scale and shift. Pick a
+    # divisor of the modulation period so no tile crosses a boundary.
+    rows = min(8, max(1, 16384 // BLOCK_SIZE))
+    while rows_per_modulation % rows:
+        rows //= 2
+    if rows > 1:
+        num_warps = 8
+    _modulated_rms_norm_vjp[(x.shape[0] // rows,)](
         vtc.DuplicatedNoNeed.from_seed(dy),
         dy.stride(0),
         vtc.Duplicated(x, dx),
@@ -238,6 +248,7 @@ def modulated_rms_norm_backward(
         rows_per_modulation=rows_per_modulation,
         WEIGHT_DTYPE=torch_to_triton_dtype[W.dtype] if W is not None else None,
         SCALE_DTYPE=torch_to_triton_dtype[scale.dtype],
+        BLOCK_ROW=rows,
         BLOCK_SIZE=BLOCK_SIZE,
         num_warps=num_warps,
     )

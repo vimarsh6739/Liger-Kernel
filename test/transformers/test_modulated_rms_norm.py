@@ -110,6 +110,7 @@ def _make_modulation(shape, hd, scale_mode, dtype):
     [
         (2, 128, 512),
         (5, 123, 123),
+        (2, 12, 1025),  # Four rows per tile, three tiles per batch with a masked tail.
     ],
 )
 @pytest.mark.parametrize(
