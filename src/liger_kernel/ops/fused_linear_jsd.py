@@ -104,7 +104,7 @@ def _project_to_float32(inputs, weight):
 # on B300).
 _CHUNK_MEM_CONST_B200 = 8
 _CHUNK_MEM_CONST_B300 = 16
-_JSD_BLOCK_SIZE = 4096
+_JSD_BLOCK_SIZE = 2048
 
 
 @triton.jit
@@ -127,8 +127,10 @@ def _online_max_count_others(m, n, o, x, mask):
     new_m = tl.maximum(m, bm)
     old_scale = tl.where(m == float("-inf"), 0.0, tl.exp(m - new_m))
     block_scale = tl.where(bm == float("-inf"), 0.0, tl.exp(bm - new_m))
-    new_n = tl.where(m == new_m, n, 0.0) + tl.where(bm == new_m, bn, 0.0)
-    new_o = tl.where(m == new_m, o, (n + o) * old_scale) + tl.where(bm == new_m, bo, (bn + bo) * block_scale)
+    # At a tie the two scales are one, but their derivatives with
+    # respect to the previous and current maxima can be nonzero.
+    new_n = tl.where(m == new_m, n * old_scale, 0.0) + tl.where(bm == new_m, bn * block_scale, 0.0)
+    new_o = (o + tl.where(m == new_m, 0.0, n)) * old_scale + (bo + tl.where(bm == new_m, 0.0, bn)) * block_scale
     return new_m, new_n, new_o
 
 
@@ -216,15 +218,15 @@ def _jsd_kernel(
     # log(q / p) = gap - log_z_ratio. Near the teacher, log_z_ratio = mean_gap + log1p(sum p expm1(gap - mean_gap))
     # keeps its small part; elsewhere the two normalizers are far enough apart to subtract.
     near = (gap_max - mean_gap <= 0.5) & (mean_gap - gap_min <= 0.5)
-    # A loop nested in a data-dependent branch needs a conditional
-    # tape. Keep the accumulation unconditional and select the scalar
-    # normalizer afterwards. Bound the unused exponent on far rows.
+    # A conditional loop needs a tape across the branch. Keep the
+    # trip count fixed and skip the correction within each tile.
     excess = 0.0
     for start in range(0, n_cols, BLOCK_SIZE):
-        offsets, mask, zs, zt = _load_logits(s_ptr, t_ptr, start, n_cols, BLOCK_SIZE)
-        p = tl.exp((zt - t_m) - t_log_z)
-        d = tl.minimum(tl.maximum(_logit_gap(zs, zt, s_m, t_m, s_n) - mean_gap, -0.5), 0.5)
-        excess += tl.sum(tl.where(mask & (p > 0.0), p * expm1(d), 0.0), axis=0)
+        if near:
+            offsets, mask, zs, zt = _load_logits(s_ptr, t_ptr, start, n_cols, BLOCK_SIZE)
+            p = tl.exp((zt - t_m) - t_log_z)
+            d = tl.minimum(tl.maximum(_logit_gap(zs, zt, s_m, t_m, s_n) - mean_gap, -0.5), 0.5)
+            excess += tl.sum(tl.where(mask & (p > 0.0), p * expm1(d), 0.0), axis=0)
     log_z_ratio = tl.where(near, mean_gap + log1p(excess), s_log_z - t_log_z)
 
     # When the two distributions nearly agree, evaluate KL(a||b) as
@@ -244,10 +246,19 @@ def _jsd_kernel(
             term = tl.where(near, exp_excess(tl.minimum(-log_q_p, 1.0)), log_q_p)
             loss += tl.sum(tl.where(mask & (q > 0.0), q * term, 0.0), axis=0)
         else:
-            h = _log_mixture_ratio(log_q_p, log_beta, log1m_beta)
-            k = _log_mixture_ratio(-log_q_p, log1m_beta, log_beta)
-            student = tl.where(near, exp_excess(tl.minimum(-h, 1.0)), h)
-            teacher = tl.where(near, exp_excess(tl.minimum(-k, 1.0)), k)
+            if near:
+                h = _log_mixture_ratio(log_q_p, log_beta, log1m_beta)
+                k = _log_mixture_ratio(-log_q_p, log1m_beta, log_beta)
+                student = exp_excess(tl.minimum(-h, 1.0))
+                teacher = exp_excess(tl.minimum(-k, 1.0))
+            else:
+                # Both ratios use the same log mixture. Factor out the
+                # larger weighted probability before exponentiating.
+                gap = log_q_p + (log1m_beta - log_beta)
+                larger_q = gap >= 0.0
+                correction = tl.log(1.0 + tl.exp(tl.where(larger_q, -gap, gap)))
+                student = tl.where(larger_q, 0.0, gap) - log1m_beta - correction
+                teacher = tl.where(larger_q, -gap, 0.0) - log_beta - correction
             loss += tl.exp(log1m_beta) * tl.sum(tl.where(mask & (q > 0.0), q * student, 0.0), axis=0)
             loss += tl.exp(log_beta) * tl.sum(tl.where(mask & (p > 0.0), p * teacher, 0.0), axis=0)
     tl.store(loss_ptr + row, loss / n_non_ignore)
@@ -358,7 +369,8 @@ def fused_linear_jsd_forward(
             MODE=mode,
             HAS_LABEL=has_label,
             BLOCK_SIZE=min(_JSD_BLOCK_SIZE, triton.next_power_of_2(V)),
-            num_warps=16 if not is_hip() else 8,
+            num_warps=8,
+            num_stages=1,
         )
         total_loss = total_loss + loss_chunk.sum()
         student_logits_chunk = grad_logits / temperature

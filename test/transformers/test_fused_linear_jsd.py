@@ -616,3 +616,27 @@ def test_scaled_gradient_respects_column_stride(layout):
 
     assert_verbose_allclose(x.grad, torch.zeros_like(x.grad))
     assert_verbose_allclose(weight.grad, torch.zeros_like(weight.grad))
+
+
+def test_jsd_tied_maxima_in_different_tiles():
+    # Online normalization rescales both tiles, even when the forward
+    # scales are exactly one. Their derivatives still contribute.
+    width = 4099
+    x = torch.eye(2, device=device, requires_grad=True)
+    w = torch.zeros(width, 2, device=device)
+    w[[0, -1], 0] = 11.0
+    w[[15, 2049, -2], 1] = 10.0
+    w.requires_grad_()
+    teacher = torch.zeros_like(w)
+    teacher[[0, 15], :] = 10.0
+
+    loss = liger_fused_linear_jsd(x, w, x.detach(), teacher)
+    z = (x.double() @ w.double().T).log_softmax(-1)
+    t = teacher.double().T.log_softmax(-1)
+    log_mix = torch.logaddexp(z, t) - math.log(2)
+    expected = 0.5 * (z.exp() * (z - log_mix) + t.exp() * (t - log_mix)).sum(-1).mean()
+    torch.testing.assert_close(loss.double(), expected, atol=1e-6, rtol=1e-5)
+    dx, dw = torch.autograd.grad(loss, (x, w))
+    rx, rw = torch.autograd.grad(expected, (x, w))
+    torch.testing.assert_close(dx, rx, atol=2e-6, rtol=1e-4)
+    torch.testing.assert_close(dw, rw, atol=2e-6, rtol=1e-4)
