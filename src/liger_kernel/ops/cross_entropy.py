@@ -58,7 +58,6 @@ def liger_cross_entropy_kernel(
     BLOCK_SIZE: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     HAS_SOFTCAPPING: tl.constexpr,
-    shift_ptr=None,
 ):
     """
     Compute per-row cross entropy and any requested auxiliary metrics.
@@ -88,7 +87,6 @@ def liger_cross_entropy_kernel(
     BLOCK_SIZE (int): The block size for Triton operations.
     HAS_WEIGHT (bool): The boolean value to determine whether assigning weight to each of the classes.
     HAS_SOFTCAPPING (bool): The boolean value to determine whether applying soft-capping or not.
-    shift_ptr: Optional passive alias of the logits for computing the stabilizing row maximum.
     """
 
     # https://github.com/triton-lang/triton/issues/1058
@@ -163,18 +161,10 @@ def liger_cross_entropy_kernel(
             X_block = tl.where(X_offsets < n_cols, X_block, float("-inf"))
         if n_cols <= BLOCK_SIZE:
             ori_X_y = tl.sum(tl.where(X_offsets == y, X_block, 0.0))
-        if shift_ptr is None:
-            block_max = tl.max(X_block)
-        else:
-            # The normalizing shift cancels from the loss. Read it through
-            # the passive alias so that cancellation does not round into a
-            # spurious gradient at the maximum, especially on wide rows.
-            shift = tl.load(
-                shift_ptr + program_id * X_stride + X_offsets, mask=X_offsets < n_cols, other=float("-inf")
-            ).to(tl.float32)
-            block_max = tl.max(shift)
-            if HAS_SOFTCAPPING:
-                block_max = softcap * tanh(block_max / softcap)
+        # The normalizing shift cancels from the loss. Detach only
+        # this use of the loaded logits so the exponentials remain
+        # active without an extra alias or another softcap.
+        block_max = vtc.stop_gradient(tl.max(X_block))
 
         # Track argmax for accuracy / predicted tokens computation
         if RETURN_TOKEN_ACCURACY or RETURN_PREDICTED_TOKENS:
@@ -278,7 +268,6 @@ def launch_cross_entropy(grid, *, X_ptr, Y_ptr, loss_ptr, HAS_GRADIENTS, **kwarg
             kwargs[name] = vtc.Const(kwargs[name])
     _cross_entropy_reverse[grid](
         X_ptr=vtc.Duplicated(X_ptr, dx),
-        shift_ptr=vtc.Const(X_ptr),
         Y_ptr=vtc.Const(Y_ptr),
         loss_ptr=vtc.Duplicated(loss_ptr, torch.ones_like(loss_ptr)),
         **kwargs,
