@@ -1668,3 +1668,18 @@ def test_none_reduction_loss_dtype_float32_backward_keeps_input_dtype(in_place):
         logits.clone().requires_grad_(True), target, None, -100, 0.0, 0.0, "none", None, False
     )[4]
     assert torch.equal(grad, (unscaled.float() * g_seen.float().unsqueeze(1)).to(torch.bfloat16))
+
+
+@pytest.mark.parametrize("vocab", [2, 129])
+def test_target_nll_underflow(vocab):
+    # The non-target mass ranges from an exact tie to underflow.
+    x = torch.zeros((5, vocab), device=device)
+    x[:, 0] = torch.tensor([0.0, 20.0, 86.0, 100.0, 130.0], device=device)
+    x.requires_grad_()
+    y = torch.zeros(x.shape[0], dtype=torch.long, device=device)
+    loss = LigerCrossEntropyFunction.apply(x, y, None, -100, 0.0, 0.0, "none")[0]
+    ref = F.cross_entropy(x.double(), y, reduction="none")
+    torch.testing.assert_close(loss.double(), ref, atol=1e-6, rtol=1e-5)
+    (dx,) = torch.autograd.grad(loss.sum(), x)
+    (dx_ref,) = torch.autograd.grad(ref.sum(), x)
+    torch.testing.assert_close(dx, dx_ref, atol=1e-7, rtol=1e-5)

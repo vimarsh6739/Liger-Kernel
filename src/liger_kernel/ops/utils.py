@@ -190,8 +190,11 @@ def target_nll(x_target, m, sum_exp_others):
     with it. Writing it as softplus(log(sum_exp_others) + m - x_target) keeps both (arXiv 2610.31642), with
     1 - p_target = -expm1(-nll).
     """
-    r = tl.log(sum_exp_others) + m - x_target
-    return tl.maximum(r, 0.0) + log1p(tl.exp(-tl.abs(r)))
+    # An empty or underflowed tail gives exactly zero loss. Keep the
+    # inactive log finite as well, so the VJP never divides zero by zero.
+    empty = sum_exp_others == 0.0
+    r = tl.log(tl.where(empty, 1.0, sum_exp_others)) + m - x_target
+    return tl.where(empty, 0.0, tl.maximum(r, 0.0) + log1p(tl.exp(-tl.abs(r))))
 
 
 @functools.cache
