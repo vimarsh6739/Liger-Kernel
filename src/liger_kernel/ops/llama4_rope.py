@@ -18,81 +18,46 @@ def _cast_and_contiguous(q, k, freqs_complex):
 
 
 @triton.jit
+def _rotate_heads(src, dst, row, heads, dim, cos, sin, n_heads: tl.constexpr, head_dim: tl.constexpr):
+    offsets = (row * n_heads + heads[:, None]) * head_dim + dim[None, :] * 2
+    mask = (heads[:, None] < n_heads) & (dim[None, :] < head_dim // 2)
+    pair = offsets[:, :, None] + tl.arange(0, 2)[None, None, :]
+    real, imag = tl.split(tl.load(src + pair, mask[:, :, None], 0.0))
+    out_real = tl.math.fma(real, cos[None, :], -(imag * sin[None, :]))
+    out_imag = tl.math.fma(real, sin[None, :], imag * cos[None, :])
+    tl.store(dst + pair, tl.join(out_real, out_imag), mask[:, :, None])
+
+
+@triton.jit
 def _llama4_rope_kernel(
     q_ptr,
     k_ptr,
     freqs_complex_ptr,
-    q_row_stride,
-    k_row_stride,
-    q_head_stride,
-    k_head_stride,
     freqs_row_stride,
     seq_len,
-    batch_size,
-    head_dim_half: tl.constexpr,
+    head_dim: tl.constexpr,
     n_q_heads: tl.constexpr,
     n_k_heads: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    HEADS: tl.constexpr = 1,
+    q_dst=None,
+    k_dst=None,
 ):
-    """
-    H100-optimized RoPE kernel with improved parallelization across heads and dimensions.
-    Grid: (batch*seq, head)
-    """
-    # 2D grid
-    pid_bs = tl.program_id(0).to(tl.int64)  # over batch*seq
-    pid_h = tl.program_id(1)  # over heads
-
-    batch_idx = pid_bs // seq_len
-    seq_idx = pid_bs % seq_len
-
-    # Bounds check
-    if batch_idx >= batch_size or seq_idx >= seq_len:
-        return
-
-    # Base pointers for this (batch, seq) position
-    base_offset = batch_idx * seq_len + seq_idx
-    q_base = q_ptr + base_offset * q_row_stride
-    k_base = k_ptr + base_offset * k_row_stride
-    freq_base = seq_idx * freqs_row_stride
-
-    # Tiling over dim/2
-    for d_start in tl.static_range(0, head_dim_half, BLOCK_SIZE):
-        d_indices = d_start + tl.arange(0, BLOCK_SIZE)
-        mask_d = d_indices < head_dim_half
-
-        # Compute offsets for the block
-        freq_offsets = d_indices[:, None] * 2 + tl.arange(0, 2)[None, :]
-        # Load the block
-        freqs_complex = tl.load(freqs_complex_ptr + freq_base + freq_offsets, mask=mask_d[:, None], other=0.0)
-        freqs_real, freqs_imag = tl.split(freqs_complex)
-
-        # Process one query head per program in pid_h
-        if pid_h < n_q_heads:
-            q_head_ptr = q_base + pid_h * q_head_stride
-            q_real = tl.load(q_head_ptr + d_indices * 2, mask=mask_d, other=0.0)
-            q_imag = tl.load(q_head_ptr + d_indices * 2 + 1, mask=mask_d, other=0.0)
-
-            # Complex multiply with FMAs: (a+ib)*(c+i d) = (a*c - b*d) + i(a*d + b*c)
-            new_q_real = tl.math.fma(q_real, freqs_real, -(q_imag * freqs_imag))
-            new_q_imag = tl.math.fma(q_real, freqs_imag, q_imag * freqs_real)
-
-            tl.store(q_head_ptr + d_indices * 2, new_q_real, mask=mask_d)
-            tl.store(q_head_ptr + d_indices * 2 + 1, new_q_imag, mask=mask_d)
-
-        # Process one key head per program in pid_h
-        if pid_h < n_k_heads:
-            k_head_ptr = k_base + pid_h * k_head_stride
-            k_real = tl.load(k_head_ptr + d_indices * 2, mask=mask_d, other=0.0)
-            k_imag = tl.load(k_head_ptr + d_indices * 2 + 1, mask=mask_d, other=0.0)
-
-            new_k_real = tl.math.fma(k_real, freqs_real, -(k_imag * freqs_imag))
-            new_k_imag = tl.math.fma(k_real, freqs_imag, k_imag * freqs_real)
-
-            tl.store(k_head_ptr + d_indices * 2, new_k_real, mask=mask_d)
-            tl.store(k_head_ptr + d_indices * 2 + 1, new_k_imag, mask=mask_d)
+    # Q and K are contiguous. A token's heads share one phase table.
+    row = tl.program_id(0).to(tl.int64)
+    heads = tl.program_id(1) * HEADS + tl.arange(0, HEADS)
+    freq_base = (row % seq_len) * freqs_row_stride
+    q_out = q_ptr if q_dst is None else q_dst
+    k_out = k_ptr if k_dst is None else k_dst
+    for start in tl.static_range(0, head_dim // 2, BLOCK_SIZE):
+        dim = start + tl.arange(0, BLOCK_SIZE)
+        freq = freq_base + dim[:, None] * 2 + tl.arange(0, 2)[None, :]
+        cos, sin = tl.split(tl.load(freqs_complex_ptr + freq, mask=dim[:, None] < head_dim // 2, other=0.0))
+        _rotate_heads(q_ptr, q_out, row, heads, dim, cos, sin, n_q_heads, head_dim)
+        _rotate_heads(k_ptr, k_out, row, heads, dim, cos, sin, n_k_heads, head_dim)
 
 
-_llama4_rope_vjp = vtc.autodiff(_llama4_rope_kernel, fast_math=True)
+_llama4_rope_vjp = vtc.autodiff(_llama4_rope_kernel, fast_math=True, zeroed_grad_args=("q_ptr", "k_ptr"))
 
 
 def _select_kernel_meta(head_dim_half: int):
@@ -131,35 +96,35 @@ def llama4_rope_forward(q, k, freqs_cis, BLOCK_SIZE: int = None, *, backward=Fal
         # Provide a default num_warps if caller pins BLOCK_SIZE
         _, num_warps = _select_kernel_meta(head_dim_half)
 
-    # 2D grid: one program per (batch, seq, head)
     n_heads_max = max(n_q_heads, n_k_heads)
-    grid = (batch_size * seq_len, n_heads_max)
-
+    heads = min(16, triton.next_power_of_2(n_heads_max))
+    grid = (batch_size * seq_len, triton.cdiv(n_heads_max, heads))
     if backward:
-        # The in-place rotation is linear in Q and K. Its VJP at zero
-        # acts on private copies of both incoming cotangents.
-        q, k = q.clone(), k.clone()
+        # Separate the outputs to eliminate the primal rotation. For
+        # fixed frequencies the VJP is independent of the Q and K data.
+        grad_q, grad_k = torch.zeros_like(q), torch.zeros_like(k)
         launch = _llama4_rope_vjp
-        args = (vtc.Duplicated(torch.zeros_like(q), q), vtc.Duplicated(torch.zeros_like(k), k), vtc.Const(freqs_cis))
+        args = (vtc.Duplicated(q, grad_q), vtc.Duplicated(k, grad_k), vtc.Const(freqs_cis))
+        outputs = dict(q_dst=vtc.DuplicatedNoNeed.from_seed(q), k_dst=vtc.DuplicatedNoNeed.from_seed(k))
     else:
         launch = _llama4_rope_kernel
         args = (q, k, freqs_cis)
+        outputs = {}
     launch[grid](
         *args,
-        q.stride(1),
-        k.stride(1),
-        q.stride(2),
-        k.stride(2),
         freqs_cis.stride(0),
         seq_len,
-        batch_size,
-        head_dim_half,
+        head_dim,
         n_q_heads,
         n_k_heads,
         BLOCK_SIZE,
+        HEADS=heads,
         num_warps=num_warps,
         num_stages=2,
+        **outputs,
     )
+    if backward:
+        q, k = grad_q, grad_k
 
     # Cast back to original dtype only if it differs from compute dtype
     if q.dtype != original_dtype:
