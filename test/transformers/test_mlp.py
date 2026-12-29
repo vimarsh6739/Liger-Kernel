@@ -356,3 +356,30 @@ def test_correctness_falconh1mlp_inference_mode(bsz, seq_len, hidden_size, inter
         y2 = liger_mlp(_input)
 
     _assert_close(y1, y2, falcon_h1_threshold(dtype))
+
+
+@pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU")
+def test_projection_tile_accumulation():
+    """Rounding each tile update to BF16 loses contributions to all three gradients."""
+    from liger_kernel.ops.mlp import _project_backward
+
+    gen = torch.Generator(device=device).manual_seed(42)
+
+    def sample(*shape):
+        return torch.randn(*shape, generator=gen, device=device, dtype=torch.bfloat16)
+
+    x = sample(2, 256, 256)
+    gate, up = sample(512, 256) / 16, sample(512, 256) / 16
+    # Include a gate beyond the overflow threshold of exp(-x).
+    x[..., 0] = 1
+    gate[0] = 0
+    gate[0, 0] = -128
+    seed = sample(2, 256, 512)
+    args = [t.double().requires_grad_() for t in (x, gate, up)]
+    a, g, u = args
+    expected = torch.nn.functional.silu(a @ g.T) * (a @ u.T)
+    reference = torch.autograd.grad(expected, args, seed.double())
+    result = _project_backward(x, gate, up, seed.clone(), 1.0)
+    for grad, ref in zip(result, reference):
+        assert grad.dtype == x.dtype
+        assert (grad.double() - ref).norm() / ref.norm() < 0.003

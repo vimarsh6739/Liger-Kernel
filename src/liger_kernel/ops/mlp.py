@@ -1,26 +1,15 @@
-"""
-Fused SwiGLU MLP: forward/backward orchestration + autograd.Function.
+"""Fused gate and up projections with a generated VJP.
 
-Shapes
-------
-input      : [B, S, dim]
-gate_weight: [hidden_dim, dim]
-up_weight  : [hidden_dim, dim]
-down_weight: [dim, hidden_dim]
-
-1. The forward kernel fuses gate_proj + up_proj + SiLU + gating into a single
-Triton kernel (down_proj stays a plain cuBLAS GEMM).
-2. The backward kernels fuse the SiLU/gating gradient (dG, dU) into one kernel,
-and dI = dG @ Wg + dU @ Wu into another, avoiding an extra HBM round trip for the
-intermediate dA tensor.
-3. G and U are cached from the forward pass instead of being recomputed in
-the backward pass (recompute-vs-store trade-off).
+The down projection is a PyTorch linear layer. Both Triton launches
+share the same SwiGLU primal. Forward uses Liger's host descriptors
+and autotuner. Reverse builds the descriptors from active pointers.
 """
 
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+import vtc
 
 # Optional: not all Triton builds ship triton.tools.tensor_descriptor.
 try:
@@ -43,10 +32,7 @@ def _l2_swizzle(pid, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, GROUP_S
     return pid_m, pid_n
 
 
-# =====================================================================
-# Forward Training
-# =====================================================================
-def _host_descriptor_pre_hook_fwd(nargs):
+def _set_projection_tiles(nargs):
     BLOCK_M = nargs["BLOCK_M"]
     BLOCK_N = nargs["BLOCK_N"]
     BLOCK_K = nargs["BLOCK_K"]
@@ -55,37 +41,15 @@ def _host_descriptor_pre_hook_fwd(nargs):
     nargs["desc_Wg"].block_shape = [BLOCK_N, BLOCK_K]
     nargs["desc_Wu"].block_shape = [BLOCK_N, BLOCK_K]
     nargs["desc_A"].block_shape = [1, BLOCK_M, BLOCK_N]
-    nargs["desc_G"].block_shape = [1, BLOCK_M, BLOCK_N]
-    nargs["desc_U"].block_shape = [1, BLOCK_M, BLOCK_N]
 
 
-@triton.autotune(
-    configs=[
-        triton.Config(
-            {"BLOCK_M": BM, "BLOCK_N": BN, "BLOCK_K": BK, "GROUP_SIZE_M": GS},
-            num_warps=w,
-            num_stages=s,
-            pre_hook=_host_descriptor_pre_hook_fwd,
-        )
-        for BM in [64, 128]
-        for BN in [128]
-        for BK in [64, 128]
-        for GS in [1, 8]  # GROUP_SIZE_M = 1 equal to no L2 swizzle.
-        for w in [4, 8]
-        for s in [2, 3]
-    ],
-    key=["dim", "hidden_dim", "bucket_M"],
-)
-# grid = [ceil(S/Block_M) * ceil(hidden_dim/Block_N), B]
 @triton.jit
-def _swiglu_kernel_forward(
+def _projection(
     # ======= TensorDescriptor =======
     desc_input,
     desc_Wg,
     desc_Wu,
     desc_A,
-    desc_G,
-    desc_U,
     # ============ shape ============
     S,
     dim,
@@ -119,47 +83,23 @@ def _swiglu_kernel_forward(
         acc_up = tl.dot(input_block, tl.trans(up_block), acc=acc_up)
 
     # Compute A_block
-    # Compile-time branch elimination, no runtime overhead.
-    if gate_multiplier == 1.0:
-        A_block = acc_gate * tl.sigmoid(acc_gate) * acc_up  # [BLOCK_M, BLOCK_N]
-    else:
+    if gate_multiplier != 1.0:
         acc_gate = acc_gate * gate_multiplier
-        A_block = acc_gate * tl.sigmoid(acc_gate) * acc_up  # [BLOCK_M, BLOCK_N]
+    A_block = acc_gate * tl.sigmoid(acc_gate) * acc_up
 
     # Write back
-    dtype = desc_input.dtype
+    dtype = desc_A.dtype
     A_block = tl.reshape(A_block, [1, BLOCK_M, BLOCK_N])
     desc_A.store([b, M_start, N_start], A_block.to(dtype))
-    G_block = tl.reshape(acc_gate, [1, BLOCK_M, BLOCK_N])
-    desc_G.store([b, M_start, N_start], G_block.to(dtype))
-    U_block = tl.reshape(acc_up, [1, BLOCK_M, BLOCK_N])
-    desc_U.store([b, M_start, N_start], U_block.to(dtype))
 
 
-# =====================================================================
-# Forward Inference
-# =====================================================================
-""" No need to save GU during inference."""
-
-
-def _host_descriptor_pre_hook_fwd_inference(nargs):
-    BLOCK_M = nargs["BLOCK_M"]
-    BLOCK_N = nargs["BLOCK_N"]
-    BLOCK_K = nargs["BLOCK_K"]
-
-    nargs["desc_input"].block_shape = [1, BLOCK_M, BLOCK_K]
-    nargs["desc_Wg"].block_shape = [BLOCK_N, BLOCK_K]
-    nargs["desc_Wu"].block_shape = [BLOCK_N, BLOCK_K]
-    nargs["desc_A"].block_shape = [1, BLOCK_M, BLOCK_N]
-
-
-@triton.autotune(
+_launch_projection = triton.autotune(
     configs=[
         triton.Config(
             {"BLOCK_M": BM, "BLOCK_N": BN, "BLOCK_K": BK, "GROUP_SIZE_M": GS},
             num_warps=w,
             num_stages=s,
-            pre_hook=_host_descriptor_pre_hook_fwd_inference,
+            pre_hook=_set_projection_tiles,
         )
         for BM in [32, 64]
         for BN in [128]
@@ -169,230 +109,67 @@ def _host_descriptor_pre_hook_fwd_inference(nargs):
         for s in [2, 3]
     ],
     key=["dim", "hidden_dim", "bucket_M"],
-)
-# grid = [ceil(S/Block_M) * ceil(hidden_dim/Block_N), B]
+)(_projection)
+
+
 @triton.jit
-def _swiglu_kernel_forward_inference(
-    # ======= TensorDescriptor =======
-    desc_input,
-    desc_Wg,
-    desc_Wu,
-    desc_A,
-    # ============ shape ============
-    S,
-    dim,
-    hidden_dim,
-    bucket_M,
-    # =========== meta data ===========
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    GROUP_SIZE_M: tl.constexpr,
-    gate_multiplier: tl.constexpr,
+def _descriptor_projection(
+    x,
+    gate,
+    up,
+    a,
+    b,
+    s,
+    dim: tl.constexpr,
+    hidden: tl.constexpr,
+    scale: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    b = tl.program_id(1)
-    # L2 swizzle
-    pid_m, pid_n = _l2_swizzle(pid, S, hidden_dim, BLOCK_M, BLOCK_N, GROUP_SIZE_M)
-
-    # Compute the starting positions for input, gate and up
-    M_start = pid_m * BLOCK_M
-    N_start = pid_n * BLOCK_N
-
-    # Compute input @ gate^T and input @ up^T
-    acc_gate = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    acc_up = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k in range(0, dim, BLOCK_K):
-        input_block = desc_input.load([b, M_start, k])  # [1, BLOCK_M, BLOCK_K]
-        input_block = tl.reshape(input_block, [BLOCK_M, BLOCK_K])  # [BLOCK_M, BLOCK_K]
-        gate_block = desc_Wg.load([N_start, k])  # [BLOCK_N, BLOCK_K]
-        acc_gate = tl.dot(input_block, tl.trans(gate_block), acc=acc_gate)
-        up_block = desc_Wu.load([N_start, k])  # [BLOCK_N, BLOCK_K]
-        acc_up = tl.dot(input_block, tl.trans(up_block), acc=acc_up)
-
-    # Compute A_block
-    # Compile-time branch elimination, no runtime overhead.
-    if gate_multiplier == 1.0:
-        A_block = acc_gate * tl.sigmoid(acc_gate) * acc_up  # [BLOCK_M, BLOCK_N]
-    else:
-        acc_gate = acc_gate * gate_multiplier
-        A_block = acc_gate * tl.sigmoid(acc_gate) * acc_up  # [BLOCK_M, BLOCK_N]
-
-    # Write back
-    dtype = desc_input.dtype
-    A_block = tl.reshape(A_block, [1, BLOCK_M, BLOCK_N])
-    desc_A.store([b, M_start, N_start], A_block.to(dtype))
+    # The reverse binder can pair raw pointers with their shadows.
+    # Build matching tensor descriptors on device for the shared primal.
+    rows = tl.cast(s, tl.int64)
+    x_desc = tl.make_tensor_descriptor(x, [b, s, dim], [rows * dim, dim, 1], [1, BM, BK])
+    g_desc = tl.make_tensor_descriptor(gate, [hidden, dim], [dim, 1], [BN, BK])
+    u_desc = tl.make_tensor_descriptor(up, [hidden, dim], [dim, 1], [BN, BK])
+    a_desc = tl.make_tensor_descriptor(a, [b, s, hidden], [rows * hidden, hidden, 1], [1, BM, BN])
+    _projection(x_desc, g_desc, u_desc, a_desc, s, dim, hidden, 0, BM, BN, BK, 1, scale)
 
 
-# =====================================================================
-# Backward dU and dG
-# =====================================================================
-"""
-Note: 
-- We don't use autotune here, 
-- because autotune could break the in-place overwrite operation. 
-- Instead, we directly use the optimal configuration for the forward kernel.
-"""
+_project_vjp = vtc.autodiff(_descriptor_projection, fast_math=True)
 
 
-# grid = [ceil(S/Block_M) * ceil(hidden_dim/Block_N), B]
-@triton.jit
-def _swiglu_kernel_backward_dGU(
-    # ======= TensorDescriptor =======
-    desc_dO,
-    desc_Wd,
-    desc_G,
-    desc_U,
-    desc_dG,
-    desc_dU,
-    # ============ shape ============
-    S,
-    dim,
-    hidden_dim,
-    # =========== meta data ===========
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    GROUP_SIZE_M: tl.constexpr,
-    gate_multiplier: tl.constexpr,
-    down_multiplier: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    b = tl.program_id(1)
-    # L2 swizzle
-    pid_m, pid_n = _l2_swizzle(pid, S, hidden_dim, BLOCK_M, BLOCK_N, GROUP_SIZE_M)
-
-    # Compute the starting positions for input, gate and up
-    M_start = pid_m * BLOCK_M
-    N_start = pid_n * BLOCK_N
-
-    acc_A = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k in range(0, dim, BLOCK_K):
-        dO_block = desc_dO.load([b, M_start, k])  # [1, BLOCK_M, BLOCK_K]
-        dO_block = tl.reshape(dO_block, [BLOCK_M, BLOCK_K])  # [BLOCK_M, BLOCK_K]
-        down_block = desc_Wd.load([k, N_start])  # [BLOCK_K, BLOCK_N]
-        acc_A = tl.dot(dO_block, down_block, acc=acc_A)  # [BLOCK_M, BLOCK_N]
-
-    # Load G and U
-    G_block = desc_G.load([b, M_start, N_start])  # [1, BLOCK_M, BLOCK_N]
-    G_block = tl.reshape(G_block, [BLOCK_M, BLOCK_N])  # [BLOCK_M, BLOCK_N]
-    U_block = desc_U.load([b, M_start, N_start])  # [1, BLOCK_M, BLOCK_N]
-    U_block = tl.reshape(U_block, [BLOCK_M, BLOCK_N])  # [BLOCK_M, BLOCK_N]
-
-    # Compute and save dU, dG
-    # NOTE: on Falcon H1 path, the forward kernel already stores G pre-multiplied
-    # by gate_multiplier, so do NOT multiply it again here.
-    G_block = G_block.to(tl.float32)
-    U_block = U_block.to(tl.float32)
-
-    sigmoid_G = tl.sigmoid(G_block)
-    silu_G = G_block * sigmoid_G
-    dtype = desc_G.dtype
-
-    if gate_multiplier == 1.0 and down_multiplier == 1.0:
-        dU = acc_A * silu_G  # [BLOCK_M, BLOCK_N]
-        dG = acc_A * U_block * (sigmoid_G + silu_G - sigmoid_G * silu_G)  # [BLOCK_M, BLOCK_N]
-    else:
-        dU = acc_A * down_multiplier * silu_G  # [BLOCK_M, BLOCK_N]
-        dG = (
-            acc_A * down_multiplier * U_block * (sigmoid_G + silu_G - sigmoid_G * silu_G) * gate_multiplier
-        )  # [BLOCK_M, BLOCK_N]
-
-    dU = tl.reshape(dU, [1, BLOCK_M, BLOCK_N])
-    desc_dU.store([b, M_start, N_start], dU.to(dtype))
-    dG = tl.reshape(dG, [1, BLOCK_M, BLOCK_N])
-    desc_dG.store([b, M_start, N_start], dG.to(dtype))
-
-
-# =====================================================================
-# Backward dI
-# =====================================================================
-def _host_descriptor_pre_hook_bwd_dI(nargs):
-    BLOCK_M = nargs["BLOCK_M"]
-    BLOCK_N = nargs["BLOCK_N"]
-    BLOCK_K = nargs["BLOCK_K"]
-
-    nargs["desc_dG"].block_shape = [1, BLOCK_M, BLOCK_K]
-    nargs["desc_Wg"].block_shape = [BLOCK_K, BLOCK_N]
-    nargs["desc_dU"].block_shape = [1, BLOCK_M, BLOCK_K]
-    nargs["desc_Wu"].block_shape = [BLOCK_K, BLOCK_N]
-    nargs["desc_dI"].block_shape = [1, BLOCK_M, BLOCK_N]
-
-
-@triton.autotune(
-    configs=[
-        triton.Config(
-            {"BLOCK_M": BM, "BLOCK_N": BN, "BLOCK_K": BK, "GROUP_SIZE_M": GS},
-            num_warps=w,
-            num_stages=s,
-            pre_hook=_host_descriptor_pre_hook_bwd_dI,
-        )
-        for BM in [64, 128]
-        for BN in [128]
-        for BK in [64, 128]
-        for GS in [1, 8]  # GROUP_SIZE_M = 1 equal to no L2 swizzle.
-        for w in [4, 8]
-        for s in [2, 3]
-    ],
-    key=["dim", "hidden_dim", "bucket_M"],
-)
-# grid = [ceil(S/Block_M) * ceil(dim/Block_N), B]
-@triton.jit
-def _swiglu_kernel_backward_dI(
-    # ======= TensorDescriptor =======
-    desc_dG,
-    desc_Wg,
-    desc_dU,
-    desc_Wu,
-    desc_dI,
-    # ============ shape ============
-    S,
-    dim,
-    hidden_dim,
-    bucket_M,
-    # =========== meta data ===========
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    GROUP_SIZE_M: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    b = tl.program_id(1)
-    # L2 swizzle
-    pid_m, pid_n = _l2_swizzle(pid, S, dim, BLOCK_M, BLOCK_N, GROUP_SIZE_M)
-
-    # Compute the starting positions
-    M_start = pid_m * BLOCK_M
-    N_start = pid_n * BLOCK_N
-
-    # Compute dI = dG @ gate_weight + dU @ up_weight
-    # [B, S, hidden_dim] @ [hidden_dim, dim] + ... @ ... = [B, S, dim]
-    #
-    # The two matmuls are accumulated in *separate* sequential K-loops rather
-    # than interleaved into one accumulator inside a single loop body. On
-    # Blackwell (SM100 / tcgen05) issuing two `tl.dot(..., acc=acc)` calls that
-    # target the same accumulator within one iteration miscompiles: it produces
-    # ~45% wrong results for bf16/fp16 and pipelines all four operands at once,
-    # which overflows shared memory (OOM) for fp32. Splitting into two loops
-    # keeps the result correct and pipelines only two operands at a time, so the
-    # BLOCK_K=64 configs fit inside the SM100 shared-memory budget.
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k in range(0, hidden_dim, BLOCK_K):
-        dG_block = desc_dG.load([b, M_start, k])  # [1, BLOCK_M, BLOCK_K]
-        dG_block = tl.reshape(dG_block, [BLOCK_M, BLOCK_K])  # [BLOCK_M, BLOCK_K]
-        gate_weight_block = desc_Wg.load([k, N_start])  # [BLOCK_K, BLOCK_N]
-        acc = tl.dot(dG_block, gate_weight_block, acc=acc)
-
-    for k in range(0, hidden_dim, BLOCK_K):
-        dU_block = desc_dU.load([b, M_start, k])  # [1, BLOCK_M, BLOCK_K]
-        dU_block = tl.reshape(dU_block, [BLOCK_M, BLOCK_K])  # [BLOCK_M, BLOCK_K]
-        up_weight_block = desc_Wu.load([k, N_start])  # [BLOCK_K, BLOCK_N]
-        acc = tl.dot(dU_block, up_weight_block, acc=acc)
-
-    # Save dI
-    dI = acc  # [BLOCK_M, BLOCK_N]
-    dI = tl.reshape(dI, [1, BLOCK_M, BLOCK_N])
-    desc_dI.store([b, M_start, N_start], dI.to(desc_dI.dtype))
+def _project_backward(x, gate, up, da, scale):
+    b, s, dim = x.shape
+    hidden = gate.shape[0]
+    # Different output tiles contribute to each projection gradient.
+    # VTC lowers descriptor load adjoints to additive TMA reductions.
+    # Each TMA reduction rounds to its destination type. Use FP32 input
+    # descriptors in the pullback so contributions from many tiles
+    # accumulate in FP32. Round once on return to the caller.
+    dtype = x.dtype
+    x, gate, up = (t.to(torch.float32, memory_format=torch.contiguous_format) for t in (x, gate, up))
+    dx, dg, du = (torch.zeros_like(t) for t in (x, gate, up))
+    bm, bn, bk = 32, 32, 32
+    grid = (triton.cdiv(s, bm) * triton.cdiv(hidden, bn), b)
+    _project_vjp[grid](
+        vtc.Duplicated(x, dx),
+        vtc.Duplicated(gate, dg),
+        vtc.Duplicated(up, du),
+        vtc.DuplicatedNoNeed.from_seed(da),
+        b,
+        s,
+        dim,
+        hidden,
+        scale,
+        bm,
+        bn,
+        bk,
+        num_warps=4,
+        num_stages=1,
+    )
+    return dx.to(dtype), dg.to(dtype), du.to(dtype)
 
 
 def get_bucket_m(M, threshold=4096, bucket_size=128):
@@ -465,32 +242,11 @@ def _check_inputs(input, gate_weight, up_weight, down_weight):
     return input, gate_weight, up_weight, down_weight
 
 
-def gemm_swiglu(
-    input: torch.Tensor,
-    gate_weight: torch.Tensor,
-    up_weight: torch.Tensor,
-    gate_multiplier: float,
-    store_preact: bool = True,
-):
-    """
-    Fused gate/up projection + SwiGLU.
-    store_preact=True (training): also stores G and U for backward, returns (AGU, fwd_best_config).
-    store_preact=False (inference): returns (A, None).
-    """
+def _project(input, gate_weight, up_weight, gate_multiplier):
     B, S, dim = input.shape
     hidden_dim = gate_weight.shape[0]
     bucket_M = get_bucket_m(B * S)
-
-    if store_preact:
-        # Optimization: merge 3 torch.empty calls into 1 to reduce allocator overhead.
-        AGU = torch.empty(B, S, 3 * hidden_dim, device=input.device, dtype=input.dtype)
-        # Slice out 3 independent 3D views.
-        A = AGU[..., :hidden_dim]
-        G = AGU[..., hidden_dim : 2 * hidden_dim]
-        U = AGU[..., 2 * hidden_dim :]
-    else:
-        A = torch.empty((B, S, hidden_dim), device=input.device, dtype=input.dtype)
-
+    A = torch.empty((B, S, hidden_dim), device=input.device, dtype=input.dtype)
     # Dummy block
     dummy_block_3D = [1, 1, 1]
     dummy_block_2D = [1, 1]
@@ -506,132 +262,18 @@ def gemm_swiglu(
         B,
     )
 
-    if store_preact:
-        desc_G = TensorDescriptor.from_tensor(tensor=G, block_shape=dummy_block_3D, padding="zero")
-        desc_U = TensorDescriptor.from_tensor(tensor=U, block_shape=dummy_block_3D, padding="zero")
-        _swiglu_kernel_forward[grid](
-            desc_input,
-            desc_Wg,
-            desc_Wu,
-            desc_A,
-            desc_G,
-            desc_U,
-            S,
-            dim,
-            hidden_dim,
-            bucket_M,
-            gate_multiplier=gate_multiplier,
-        )
-        return AGU, _swiglu_kernel_forward.best_config
-    else:
-        _swiglu_kernel_forward_inference[grid](
-            desc_input,
-            desc_Wg,
-            desc_Wu,
-            desc_A,
-            S,
-            dim,
-            hidden_dim,
-            bucket_M,
-            gate_multiplier=gate_multiplier,
-        )
-        return A, None
-
-
-def swiglu_backward_dGU(
-    dO: torch.Tensor,
-    down_weight: torch.Tensor,
-    AGU: torch.Tensor,
-    fwd_best_config,
-    gate_multiplier: float,
-    down_multiplier: float,
-) -> torch.Tensor:
-    B, S, dim = dO.shape
-    hidden_dim = down_weight.shape[1]
-
-    G = AGU[..., hidden_dim : 2 * hidden_dim]
-    U = AGU[..., 2 * hidden_dim :]
-
-    # Reuse the memory of GU to store dGU, in order to save memory.
-    dG, dU = G, U
-
-    # Use forward best config.
-    BLOCK_M = fwd_best_config.kwargs["BLOCK_M"]
-    BLOCK_N = fwd_best_config.kwargs["BLOCK_N"]
-    BLOCK_K = fwd_best_config.kwargs["BLOCK_K"]
-    GROUP_SIZE_M = fwd_best_config.kwargs["GROUP_SIZE_M"]
-
-    desc_dO = TensorDescriptor.from_tensor(tensor=dO, block_shape=[1, BLOCK_M, BLOCK_K], padding="zero")
-    desc_Wd = TensorDescriptor.from_tensor(tensor=down_weight, block_shape=[BLOCK_K, BLOCK_N], padding="zero")
-    desc_G = TensorDescriptor.from_tensor(tensor=G, block_shape=[1, BLOCK_M, BLOCK_N], padding="zero")
-    desc_U = TensorDescriptor.from_tensor(tensor=U, block_shape=[1, BLOCK_M, BLOCK_N], padding="zero")
-    desc_dG = TensorDescriptor.from_tensor(tensor=dG, block_shape=[1, BLOCK_M, BLOCK_N], padding="zero")
-    desc_dU = TensorDescriptor.from_tensor(tensor=dU, block_shape=[1, BLOCK_M, BLOCK_N], padding="zero")
-
-    grid_dGU = lambda META: (
-        triton.cdiv(S, META["BLOCK_M"]) * triton.cdiv(hidden_dim, META["BLOCK_N"]),
-        B,
-    )
-
-    _swiglu_kernel_backward_dGU[grid_dGU](
-        desc_dO,
-        desc_Wd,
-        desc_G,
-        desc_U,
-        desc_dG,
-        desc_dU,
-        S,
-        dim,
-        hidden_dim,
-        BLOCK_M=BLOCK_M,
-        BLOCK_N=BLOCK_N,
-        BLOCK_K=BLOCK_K,
-        GROUP_SIZE_M=GROUP_SIZE_M,
-        gate_multiplier=gate_multiplier,
-        down_multiplier=down_multiplier,
-        num_warps=fwd_best_config.num_warps,
-        num_stages=fwd_best_config.num_stages,
-    )
-
-
-def swiglu_backward_dI(
-    gate_weight: torch.Tensor,
-    up_weight: torch.Tensor,
-    AGU: torch.Tensor,
-) -> torch.Tensor:
-    B, S, _ = AGU.shape
-    hidden_dim, dim = gate_weight.shape
-    bucket_M = get_bucket_m(B * S)
-    dI = torch.empty((B, S, dim), device=gate_weight.device, dtype=gate_weight.dtype)
-    dG = AGU[..., hidden_dim : 2 * hidden_dim]
-    dU = AGU[..., 2 * hidden_dim :]
-
-    dummy_block_3D = [1, 1, 1]
-    dummy_block_2D = [1, 1]
-    desc_dG = TensorDescriptor.from_tensor(tensor=dG, block_shape=dummy_block_3D, padding="zero")
-    desc_dU = TensorDescriptor.from_tensor(tensor=dU, block_shape=dummy_block_3D, padding="zero")
-    desc_dI = TensorDescriptor.from_tensor(tensor=dI, block_shape=dummy_block_3D, padding="zero")
-    desc_Wg = TensorDescriptor.from_tensor(tensor=gate_weight, block_shape=dummy_block_2D, padding="zero")
-    desc_Wu = TensorDescriptor.from_tensor(tensor=up_weight, block_shape=dummy_block_2D, padding="zero")
-
-    grid_dI = lambda META: (
-        triton.cdiv(S, META["BLOCK_M"]) * triton.cdiv(dim, META["BLOCK_N"]),
-        B,
-    )
-
-    _swiglu_kernel_backward_dI[grid_dI](
-        desc_dG,
+    _launch_projection[grid](
+        desc_input,
         desc_Wg,
-        desc_dU,
         desc_Wu,
-        desc_dI,
+        desc_A,
         S,
         dim,
         hidden_dim,
         bucket_M,
+        gate_multiplier=gate_multiplier,
     )
-
-    return dI
+    return A
 
 
 class LigerMLPFunction(torch.autograd.Function):
@@ -651,52 +293,24 @@ class LigerMLPFunction(torch.autograd.Function):
             )
         assert input.is_cuda and gate_weight.is_cuda and up_weight.is_cuda and down_weight.is_cuda
         input, gate_weight, up_weight, down_weight = _check_inputs(input, gate_weight, up_weight, down_weight)
-        # Note:
-        # PyTorch automatically disables global gradient computation during
-        # the forward pass, so torch.is_grad_enabled() cannot be used.
-        store_preact = any(ctx.needs_input_grad)
-        out, fwd_best_config = gemm_swiglu(input, gate_weight, up_weight, gate_multiplier, store_preact)
-        if store_preact:
-            ctx.save_for_backward(input, gate_weight, up_weight, down_weight, out)
-            ctx.fwd_best_config = fwd_best_config
+        activation = _project(input, gate_weight, up_weight, gate_multiplier)
+        if any(ctx.needs_input_grad):
+            ctx.save_for_backward(input, gate_weight, up_weight, down_weight, activation)
             ctx.gate_multiplier = gate_multiplier
             ctx.down_multiplier = down_multiplier
-            hidden_dim = gate_weight.shape[0]
-            if down_multiplier == 1.0:
-                return F.linear(out[..., :hidden_dim], down_weight)
-            else:
-                return F.linear(out[..., :hidden_dim], down_weight) * down_multiplier
-        else:
-            # Inference mode: no GU saving.
-            if down_multiplier == 1.0:
-                return F.linear(out, down_weight)
-            else:
-                return F.linear(out, down_weight) * down_multiplier
+        out = F.linear(activation, down_weight)
+        return out if down_multiplier == 1.0 else out * down_multiplier
 
     @staticmethod
     def backward(ctx, dO):
+        x, gate, up, down, activation = ctx.saved_tensors
+        # Differentiate the surrounding PyTorch linear projection and pass
+        # its activation cotangent to the generated Triton kernel.
         dO = _ensure_tma_compatible(dO)
-        input, gate_weight, up_weight, down_weight, AGU = ctx.saved_tensors
-        gate_multiplier, down_multiplier = ctx.gate_multiplier, ctx.down_multiplier
-        hidden_dim, dim = gate_weight.shape
-
-        # Compute dWd.
-        A = AGU[..., :hidden_dim]
-        if down_multiplier == 1.0:
-            dWd = dO.reshape(-1, dim).T @ A.reshape(-1, hidden_dim)  # [dim, hidden_dim]
-        else:
-            dWd = dO.reshape(-1, dim).T @ A.reshape(-1, hidden_dim) * down_multiplier
-
-        # Compute dU and dG by triton kernel.
-        # The original G and U will be overwritten by dG and dU.
-        swiglu_backward_dGU(dO, down_weight, AGU, ctx.fwd_best_config, gate_multiplier, down_multiplier)
-
-        # Compute dWug by a single large GEMM.
-        dGU = AGU[..., hidden_dim:]
-        dWug = dGU.reshape(-1, 2 * hidden_dim).T @ input.reshape(-1, dim)  # [2*hidden_dim, dim]
-        dWg, dWu = dWug[:hidden_dim], dWug[hidden_dim:]  # [hidden_dim, dim]
-
-        # Compute dI by triton kernel.
-        dI = swiglu_backward_dI(gate_weight, up_weight, AGU)
-
-        return dI, dWg, dWu, dWd, None, None
+        da = dO @ down
+        dw = dO.flatten(0, 1).T @ activation.flatten(0, 1)
+        if ctx.down_multiplier != 1.0:
+            da = da * ctx.down_multiplier
+            dw = dw * ctx.down_multiplier
+        dx, dg, du = _project_backward(x, gate, up, da, ctx.gate_multiplier)
+        return dx, dg, du, dw, None, None
