@@ -286,3 +286,25 @@ def test_torch_compile_dynamic_batch_matches_eager(dtype):
             actual = compiled(x, residual)
         for got, want in zip(actual, expected):
             torch.testing.assert_close(got, want, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("mode,offset", [("llama", 0.0), ("gemma", 1.0)])
+def test_shared_weight_with_both_output_seeds(mode, offset):
+    torch.manual_seed(42)
+    x = torch.randn((1024, 2048), device=device, dtype=torch.bfloat16, requires_grad=True)
+    r = torch.randn_like(x, requires_grad=True)
+    w = torch.randn(x.shape[1], device=device, dtype=x.dtype, requires_grad=True)
+    y, s = LigerFusedAddRMSNormFunction.apply(x, r, w, 1e-6, offset, mode, False)
+    dy, ds = torch.randn_like(y), torch.randn_like(s)
+    actual = torch.autograd.grad((y, s), (x, r, w), (dy, ds), retain_graph=True)
+
+    rx, rr, rw = [a.detach().double().requires_grad_() for a in (x, r, w)]
+    rs = rx + rr
+    ry = torch.nn.functional.rms_norm(rs, (x.shape[1],), rw + offset, 1e-6)
+    expected = torch.autograd.grad((ry, rs), (rx, rr, rw), (dy.double(), ds.double()))
+    for got, want in zip((y, s, *actual), (ry, rs, *expected)):
+        # The residual addition and the final output both round to BF16.
+        assert (got.double() - want).norm() / want.norm() < 0.005
+    zero = torch.autograd.grad((y, s), (x, r, w), (torch.zeros_like(dy), torch.zeros_like(ds)))
+    for grad in zero:
+        assert torch.count_nonzero(grad) == 0

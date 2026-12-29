@@ -8,7 +8,6 @@ from triton.language.math import rsqrt
 from liger_kernel.ops.utils import calculate_settings
 from liger_kernel.ops.utils import ensure_contiguous
 from liger_kernel.ops.utils import set_large_grf_mode
-from liger_kernel.ops.utils import torch_to_triton_dtype
 
 _CASTING_MODE_NONE: tl.constexpr = tl.constexpr(-1)
 _CASTING_MODE_LLAMA: tl.constexpr = tl.constexpr(0)
@@ -34,7 +33,7 @@ def _fused_add_rms_norm_forward_kernel(
     offset,
     casting_mode: tl.constexpr,  # constexpr so the `if` blocks can be optimized out
     BLOCK_SIZE: tl.constexpr,
-    WEIGHT_DTYPE: tl.constexpr = None,
+    ROWS_PER_PROGRAM: tl.constexpr = 1,
     PARTS: tl.constexpr = 1,
 ):
     """
@@ -52,71 +51,50 @@ def _fused_add_rms_norm_forward_kernel(
     The backward pass is also adapted to support the residual addition in the backward pass.
     """
 
-    row_idx = tl.program_id(0).to(tl.int64)
-    col_offsets = tl.arange(0, BLOCK_SIZE)
-    mask = col_offsets < n_cols
-
-    Y_ptr += row_idx * Y_row_stride
-    S_ptr += row_idx * S_row_stride
-    X_ptr += row_idx * X_row_stride
-    RSTD_ptr += row_idx * RSTD_row_stride
-
-    X_row = tl.load(X_ptr + col_offsets, mask=mask, other=0)
-    if R_ptr is None:
-        # The reverse launch already has the residual sum from forward.
-        S_row = X_row
-    else:
-        R_row = tl.load(R_ptr + row_idx * R_row_stride + col_offsets, mask=mask, other=0)
-        S_row = X_row + R_row
-    S_row_dtype = S_row.dtype
-    W_row = tl.load(W_ptr + (row_idx % PARTS) * n_cols + col_offsets, mask=mask, other=0)
-
-    # On Llama, only rstd is computed on fp32
-    if casting_mode == _CASTING_MODE_LLAMA:
-        S_row = S_row.to(tl.float32)
-
-    # Gemma computes everything on fp32, and then casts back the output to the original dtype
+    pid = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = cols < n_cols
+    # Load the weight once so reverse mode accumulates over rows.
+    w = tl.load(W_ptr + (pid % PARTS) * n_cols + cols, mask=mask, other=0)
     if casting_mode == _CASTING_MODE_GEMMA:
-        W_row = W_row.to(tl.float32)
-        S_row = S_row.to(tl.float32)
+        w = w.to(tl.float32)
+    if casting_mode != _CASTING_MODE_NONE:
+        weight = tl.cast(offset, tl.float32) + w
 
-    # Store the same sum after promotion. The residual cotangent then
-    # combines with the normalization cotangent before rounding to dX.
-    tl.store(S_ptr + col_offsets, S_row, mask=mask)
-    if casting_mode == _CASTING_MODE_NONE:
-        eps = tl.cast(eps, S_row_dtype)
-        offset = tl.cast(offset, S_row_dtype)
-    else:
-        # Force fp32 scalars: Inductor may use fp64 under torch.compile and tank throughput.
-        eps = tl.cast(eps, tl.float32)
-        offset = tl.cast(offset, tl.float32)
+    for i in range(ROWS_PER_PROGRAM):
+        row = pid * ROWS_PER_PROGRAM + i
+        s = tl.load(X_ptr + row * X_row_stride + cols, mask=mask, other=0)
+        if R_ptr is not None:
+            # Reverse already has this residual sum from forward.
+            s += tl.load(R_ptr + row * R_row_stride + cols, mask=mask, other=0)
+        dtype = s.dtype
+        if casting_mode == _CASTING_MODE_NONE:
+            # X and the residual can have different input dtypes.
+            scale = tl.cast(offset, dtype) + w
+        else:
+            s = s.to(tl.float32)
+            scale = weight
+        # Combine the residual and normalization cotangents before rounding.
+        tl.store(S_ptr + row * S_row_stride + cols, s, mask=mask)
+        rstd = rsqrt(tl.sum(s * s, axis=0) / n_cols + tl.cast(eps, s.dtype))
+        rstd_ptr = RSTD_ptr + row * RSTD_row_stride
+        if ROWS_PER_PROGRAM > 1:
+            rstd = vtc.saved_value(rstd, tl.load(rstd_ptr))
+        else:
+            tl.store(rstd_ptr, rstd)
 
-    mean_square = tl.sum(S_row * S_row, axis=0) / n_cols
-    rstd = rsqrt(mean_square + eps)
-
-    # We can save time by caching rms with minimal memory overhead
-    # because rms is much smaller compared to X_row, as rms is for each row.
-    # However, on the computation side, it can save 4 operations (*, sum, /, sqrt).
-    tl.store(RSTD_ptr, rstd)
-
-    S_row = S_row * rstd
-
-    # On Llama, the multiplication with the weight is done on the original dtype
-    if casting_mode == _CASTING_MODE_LLAMA:
-        S_row = S_row.to(S_row_dtype)
-
-    weight = offset + W_row
-    if WEIGHT_DTYPE is not None and casting_mode == _CASTING_MODE_LLAMA:
-        # The FP32 shadow must not promote the Llama multiply in reverse.
-        weight = weight.to(WEIGHT_DTYPE)
-    Y_row = S_row * weight
-
-    if casting_mode == _CASTING_MODE_GEMMA:
-        Y_row = Y_row.to(S_row_dtype)
-
-    tl.store(Y_ptr + col_offsets, Y_row, mask=mask)
+        norm = s * rstd
+        if casting_mode == _CASTING_MODE_LLAMA:
+            norm = norm.to(dtype)
+        y = norm * scale
+        if casting_mode == _CASTING_MODE_GEMMA:
+            y = y.to(dtype)
+        tl.store(Y_ptr + row * Y_row_stride + cols, y, mask=mask)
 
 
+_stream_fused_add_rms_norm_vjp = vtc.autodiff(
+    _fused_add_rms_norm_forward_kernel, fast_math=True, zeroed_grad_args=("X_ptr",)
+)
 _fused_add_rms_norm_vjp = vtc.autodiff(
     _fused_add_rms_norm_forward_kernel, fast_math=True, zeroed_grad_args=("X_ptr",), saved_output_args=("RSTD_ptr",)
 )
@@ -179,7 +157,7 @@ def fused_add_rms_norm_forward(X, R, W, eps, offset, casting_mode):
         offset,
         casting_mode,
         BLOCK_SIZE=BLOCK_SIZE,
-        WEIGHT_DTYPE=None,
+        ROWS_PER_PROGRAM=1,
         PARTS=1,
         num_warps=num_warps,
         num_stages=num_stages,
@@ -198,11 +176,28 @@ def fused_add_rms_norm_backward(
     dy = dY.view_as(s)
     seed = dS_out.view_as(s) if dS_out is not None else torch.zeros_like(s)
     ds = torch.zeros_like(s)
-    # Bound the length of each FP32 atomic sum for tall matrices.
-    parts = min(128, triton.cdiv(s.shape[0], 64)) if needs_dw else 1
-    weights = W.float().expand(parts, -1).contiguous() if needs_dw else W
-    dw = torch.zeros_like(weights) if needs_dw else None
-    _fused_add_rms_norm_vjp[(s.shape[0],)](
+    n_rows, n_cols = s.shape
+    stream = (
+        needs_dw
+        and n_rows >= 1024
+        and n_rows % 8 == 0
+        and n_cols == BLOCK_SIZE
+        and 1024 < BLOCK_SIZE <= 4096
+        and casting_mode != _CASTING_MODE_NONE.value
+    )
+    if stream:
+        # Eight rows share one FP32 update, with no replicated weights.
+        rows, parts, weights = 8, 1, W
+        num_warps, num_stages = 8, 1
+        vjp = _stream_fused_add_rms_norm_vjp
+    else:
+        # Bound the length of each atomic sum on the single-row path.
+        rows = 1
+        parts = min(128, triton.cdiv(n_rows, 64)) if needs_dw else 1
+        weights = W.expand(parts, -1).contiguous() if parts > 1 else W
+        vjp = _fused_add_rms_norm_vjp
+    dw = torch.zeros_like(weights, dtype=torch.float32) if needs_dw else None
+    vjp[(n_rows // rows,)](
         vtc.DuplicatedNoNeed.from_seed(dy),
         dy.stride(0),
         vtc.DuplicatedNoNeed.from_seed(seed),
@@ -219,7 +214,7 @@ def fused_add_rms_norm_backward(
         eps,
         offset,
         casting_mode,
-        WEIGHT_DTYPE=torch_to_triton_dtype[W.dtype] if W is not None else None,
+        ROWS_PER_PROGRAM=rows,
         PARTS=parts,
         BLOCK_SIZE=BLOCK_SIZE,
         num_warps=num_warps,
@@ -228,7 +223,9 @@ def fused_add_rms_norm_backward(
     dx = ds.view_as(dY)
     if in_place:
         dx = dY.copy_(dx)
-    return dx, dx, dw.sum(0).to(W.dtype) if needs_dw else None
+    if parts > 1:
+        dw = dw.sum(0)
+    return dx, dx, dw.to(W.dtype) if needs_dw else None
 
 
 class LigerFusedAddRMSNormFunction(torch.autograd.Function):
