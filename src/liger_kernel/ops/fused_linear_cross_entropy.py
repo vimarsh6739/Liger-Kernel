@@ -9,7 +9,7 @@ from packaging.version import Version
 import liger_kernel.functional  # noqa: F401
 
 from liger_kernel.backends import dispatch
-from liger_kernel.ops.cross_entropy import liger_cross_entropy_kernel
+from liger_kernel.ops.cross_entropy import launch_cross_entropy
 from liger_kernel.ops.utils import amp_custom_bwd
 from liger_kernel.ops.utils import amp_custom_fwd
 from liger_kernel.ops.utils import element_mul_kernel
@@ -216,7 +216,8 @@ def fused_linear_cross_entropy_forward(
             predicted_tokens_1d_slice = predicted_tokens_1d[start_idx:end_idx] if return_predicted_tokens else None
             block_size = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
 
-            liger_cross_entropy_kernel[(end_idx - start_idx,)](
+            grad_logits_chunk = launch_cross_entropy(
+                (end_idx - start_idx,),
                 X_ptr=logits_chunk,
                 X_stride=logits_chunk.stride(-2),
                 Y_ptr=target_chunk,
@@ -247,7 +248,6 @@ def fused_linear_cross_entropy_forward(
                 BLOCK_SIZE=block_size,
                 num_warps=32 if not is_hip() else 16,
             )
-            grad_logits_chunk = logits_chunk
         else:
             ce_args = (
                 logits_chunk,

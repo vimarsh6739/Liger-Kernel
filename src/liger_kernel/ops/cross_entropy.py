@@ -58,12 +58,10 @@ def liger_cross_entropy_kernel(
     BLOCK_SIZE: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     HAS_SOFTCAPPING: tl.constexpr,
-    HAS_GRADIENTS: tl.constexpr,
     shift_ptr=None,
 ):
     """
-    This kernel computes both cross entropy loss and the gradient of the input.
-    We only consider hard label + mean reduction for now. Please refer to https://pytorch.org/docs/stable/generated/torch.nn.CrossEntropyLoss.html for the math.
+    Compute per-row cross entropy and any requested auxiliary metrics.
 
     Parameters:
     X_ptr: Pointer to input tensor.
@@ -90,7 +88,7 @@ def liger_cross_entropy_kernel(
     BLOCK_SIZE (int): The block size for Triton operations.
     HAS_WEIGHT (bool): The boolean value to determine whether assigning weight to each of the classes.
     HAS_SOFTCAPPING (bool): The boolean value to determine whether applying soft-capping or not.
-    HAS_GRADIENTS (bool): The boolean value to determine whether calculating gradients in forward pass.
+    shift_ptr: Optional passive alias of the logits for computing the stabilizing row maximum.
     """
 
     # https://github.com/triton-lang/triton/issues/1058
@@ -105,12 +103,6 @@ def liger_cross_entropy_kernel(
     X_ptr += program_id * X_stride
 
     if y == ignore_index:
-        # The forward pass reuses X as gradient storage. If no gradient is
-        # needed, preserving X avoids mutating caller-owned logits.
-        if HAS_GRADIENTS:
-            for i in range(0, n_cols, BLOCK_SIZE):
-                X_offsets = i + tl.arange(0, BLOCK_SIZE)
-                tl.store(X_ptr + X_offsets, 0.0, mask=X_offsets < n_cols)
         # For ignored tokens, set token accuracy to 0
         if RETURN_TOKEN_ACCURACY:
             token_accuracy_ptr += program_id * token_accuracy_stride
@@ -209,107 +201,7 @@ def liger_cross_entropy_kernel(
     #                    = max(X) + log (sum(e ^ (X_i - max(X)))) = m + log d
     lse = m + tl.log(d)
 
-    # 4. [Online Softmax] Second pass: compute gradients
-    # For 'mean' reduction, gradients are normalized by number of non-ignored elements (N)
-    # dx_y = (softmax(x_y) - 1) / N
-    # dx_i = softmax(x_i) / N, i != y
-    # For label smoothing:
-    # dx_i = (softmax(x_i) - label_smoothing / V) / N, V = n_cols, i != y
-    # dx_y = (softmax(x_y) - label_smoothing / V - (1 - label_smoothing)) / N
-    #      = dx_i - (1 - label_smoothing) / N
-    # With Z loss:
-    # dx_i = ((1 + 2 * lse_square_scale * lse) * softmax(x_i) - label_smoothing / V) / N, i != y
-    # dx_y = dx_i - (1 - label_smoothing) / N
-    # For 'sum' reduction, no normalization is applied:
-    # dx_y = softmax(x_y) - 1
-    # dx_i = softmax(x_i), for i ≠ y
-    if HAS_GRADIENTS:
-        for i in range(0, n_cols, BLOCK_SIZE):
-            X_offsets = i + tl.arange(0, BLOCK_SIZE)
-            X_block = tl.load(
-                X_ptr + X_offsets,
-                mask=X_offsets < n_cols,
-                other=float("-inf"),
-                # Ensure float32 precision for softmax calculation
-            ).cast(tl.float32)
-            if HAS_SOFTCAPPING:
-                intermediate = tanh(X_block / softcap)
-                X_block = softcap * intermediate
-
-            if not HAS_WEIGHT:
-                # softmax(x_i)
-                X_block = tl.exp2((X_block - m) * LOG2_E) / d
-                # derivative of z-loss: 2 * lse_square_scale * lse * softmax(x_i)
-                X_block += 2 * lse_square_scale * lse * X_block
-                # smoothing term
-                X_block += -eps
-                # reduction scale
-                if reduction == "mean":
-                    X_block = X_block / n_non_ignore
-            else:
-                weight_block = tl.load(weight_ptr + X_offsets, mask=X_offsets < n_cols)
-                softmax_X = tl.exp2((X_block - m) * LOG2_E) / d
-                # derivative of original_loss
-                dloss_ori = (1 - label_smoothing) * softmax_X
-                dloss_ori = dloss_ori * weight_y
-                # derivative of smooth_loss
-                dloss_smooth = eps * (-weight_block + softmax_X * weight_sum)
-                # derivative of z-loss
-                dz_loss = 2 * lse_square_scale * lse * softmax_X
-                # reduction scale
-                if reduction == "mean":
-                    dloss_ori = dloss_ori / sum_non_ignore_weight
-                    dloss_smooth = dloss_smooth / sum_non_ignore_weight
-                    # TODO: Implement weighted z_loss. Currently, z_loss is not scaled by weight.
-                    dz_loss = dz_loss / n_non_ignore
-                # derivative of total_loss
-                X_block = dloss_ori + dloss_smooth + dz_loss
-
-            # chain rule softcapping
-            # d(softcap * tanh(x / softcap)) = (1 - tanh^2(x / softcap))
-            if HAS_SOFTCAPPING:
-                X_block = X_block * (1 - intermediate * intermediate)
-
-            tl.store(X_ptr + X_offsets, X_block, mask=X_offsets < n_cols)
-
-        # dx_y correction: recompute the true-class gradient once, in fp32, and overwrite X[y]
-        # (replaces the per-element tl.where removed above). The -(1 - label_smoothing) term must
-        # be folded in *before* the result is rounded to X's dtype: dx_y = (softmax(x_y) - 1) / N
-        # cancels catastrophically as softmax(x_y) -> 1, so a read-modify-write of the value the
-        # loop already stored would lose most of the significant bits in bf16/fp16.
-        # ori_X_y is the (softcapped) fp32 logit at y, so softmax_X_y matches the loop exactly.
-        # Barrier first so the loop's in-place store to X[y] cannot land after this store.
-        tl.debug_barrier()
-        softmax_X_y = tl.exp2((ori_X_y - m) * LOG2_E) / d
-        # softmax(x_y) - 1 == -d_others / d, without the cancellation
-        softmax_X_y_m1 = -d_others / d
-        if not HAS_WEIGHT:
-            dx_y = softmax_X_y_m1
-            dx_y += 2 * lse_square_scale * lse * softmax_X_y
-            dx_y += -eps
-            dx_y += label_smoothing
-            if reduction == "mean":
-                dx_y = dx_y / n_non_ignore
-        else:
-            dloss_ori_y = (1 - label_smoothing) * softmax_X_y_m1
-            dloss_ori_y = dloss_ori_y * weight_y
-            dloss_smooth_y = eps * (-weight_y + softmax_X_y * weight_sum)
-            dz_loss_y = 2 * lse_square_scale * lse * softmax_X_y
-            if reduction == "mean":
-                dloss_ori_y = dloss_ori_y / sum_non_ignore_weight
-                dloss_smooth_y = dloss_smooth_y / sum_non_ignore_weight
-                dz_loss_y = dz_loss_y / n_non_ignore
-            dx_y = dloss_ori_y + dloss_smooth_y + dz_loss_y
-        if HAS_SOFTCAPPING:
-            t_y = ori_X_y / softcap
-            dx_y = dx_y * (1 - t_y * t_y)
-        tl.store(X_ptr + y, dx_y)
-
-    # We need tl.debug_barrier() to ensure the new result of X_ptr is written as mentioned in
-    # https://github.com/triton-lang/triton/blob/ba42a5c68fd0505f8c42f4202d53be0f8d9a5fe0/python/triton/ops/cross_entropy.py#L34
-    tl.debug_barrier()
-
-    # 5. Calculate the loss
+    # 4. Calculate the loss
 
     # loss = log (softmax(X_y)) = log ((e ^ (X_y - max(X)) / sum(e ^ (X - max(X))))
     #      = (X_y - max(X)) - log(sum(e ^ (X - max(X))))
@@ -364,7 +256,7 @@ _cross_entropy_reverse = vtc.autodiff(liger_cross_entropy_kernel, fast_math=True
 def launch_cross_entropy(grid, *, X_ptr, Y_ptr, loss_ptr, HAS_GRADIENTS, **kwargs):
     """Compute per-row losses and, when requested, their unit-seeded VJP."""
     if not HAS_GRADIENTS:
-        liger_cross_entropy_kernel[grid](X_ptr=X_ptr, Y_ptr=Y_ptr, loss_ptr=loss_ptr, HAS_GRADIENTS=False, **kwargs)
+        liger_cross_entropy_kernel[grid](X_ptr=X_ptr, Y_ptr=Y_ptr, loss_ptr=loss_ptr, **kwargs)
         return X_ptr
 
     # The loss already includes the reduction, class weights, smoothing
@@ -378,7 +270,6 @@ def launch_cross_entropy(grid, *, X_ptr, Y_ptr, loss_ptr, HAS_GRADIENTS, **kwarg
         shift_ptr=vtc.Const(X_ptr),
         Y_ptr=vtc.Const(Y_ptr),
         loss_ptr=vtc.Duplicated(loss_ptr, torch.ones_like(loss_ptr)),
-        HAS_GRADIENTS=False,
         **kwargs,
     )
     return dx

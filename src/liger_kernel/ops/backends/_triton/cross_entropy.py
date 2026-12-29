@@ -22,7 +22,7 @@ import triton
 from liger_kernel.backends import Capability
 from liger_kernel.backends import register_op
 from liger_kernel.ops.cross_entropy import LigerCrossEntropyFunction
-from liger_kernel.ops.cross_entropy import liger_cross_entropy_kernel
+from liger_kernel.ops.cross_entropy import launch_cross_entropy
 from liger_kernel.ops.utils import is_hip
 from liger_kernel.utils import infer_device
 
@@ -103,7 +103,7 @@ _MAX_FUSED_SIZE = 2048 if infer_device() == "npu" else 65536 // 2
     default_mode="default",
     preference_rank=50,
     notes=(
-        "Per-chunk CE primitive (returns per-row loss + in-place grad logits). "
+        "Per-chunk CE primitive (returns per-row loss + logits gradient). "
         "Used by fused_linear_cross_entropy so composed ops route through the dispatcher."
     ),
 )
@@ -126,15 +126,10 @@ def cross_entropy_loss_and_grad_triton(
     *,
     mode: Optional[str] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]:
-    """Compute per-row loss + in-place grad for one chunk of logits.
+    """Compute per-row losses and metrics, plus the requested logits gradient.
 
-    Triton path: writes the gradient **in-place into** ``logits_chunk``
-    (matching the existing fused_linear_cross_entropy behaviour — no extra
-    allocation). Caller is responsible for accumulating the per-row loss.
-
-    Returns:
-        ``(loss_1d, z_loss_1d, token_accuracy_1d, predicted_tokens_1d, grad_logits)``
-        where ``grad_logits is logits_chunk`` (the in-place write).
+    Callers must use the returned gradient. With gradients disabled the
+    last result is the unmodified logits buffer.
     """
     if mode not in (None, "default"):
         raise ValueError(f"cross_entropy_loss_and_grad_triton: only mode='default'; got {mode!r}")
@@ -151,7 +146,8 @@ def cross_entropy_loss_and_grad_triton(
         torch.full((n_rows,), -1, dtype=torch.int64, device=logits_chunk.device) if return_predicted_tokens else None
     )
 
-    liger_cross_entropy_kernel[(n_rows,)](
+    grad_logits = launch_cross_entropy(
+        (n_rows,),
         X_ptr=logits_chunk,
         X_stride=logits_chunk.stride(-2),
         Y_ptr=target_chunk,
@@ -183,4 +179,4 @@ def cross_entropy_loss_and_grad_triton(
         num_warps=32 if not is_hip() else 16,
     )
 
-    return loss_1d, z_loss_1d, token_accuracy_1d, predicted_tokens_1d, logits_chunk
+    return loss_1d, z_loss_1d, token_accuracy_1d, predicted_tokens_1d, grad_logits
