@@ -59,3 +59,19 @@ def test_embedding_correctness(num_embeddings, embedding_dim, padding_idx, dtype
     liger_output.backward(grad_output)
 
     assert torch.allclose(torch_embedding.weight.grad, liger_embedding.weight.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_embedding_function_repeated_indices():
+    from liger_kernel.ops import LigerEmbeddingFunction
+
+    # Include repeats in different program tiles and a partial feature tile.
+    weight = torch.randn(31, 131, device="cuda", requires_grad=True)
+    indices = torch.arange(159, device="cuda").view(3, 53) % 17
+    reference = torch.nn.functional.embedding(indices, weight)
+    output = LigerEmbeddingFunction.apply(weight, indices)
+    torch.testing.assert_close(output, reference)
+    seed = torch.randn_like(output)
+    expected = torch.autograd.grad(reference, weight, seed)[0]
+    actual = torch.autograd.grad(output, weight, seed)[0]
+    torch.testing.assert_close(actual, expected)

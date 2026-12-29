@@ -1,6 +1,7 @@
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from liger_kernel.ops.utils import ensure_contiguous
 
@@ -37,40 +38,7 @@ def embedding_forward_kernel(
     tl.store(output_ptr + output_offsets, embeddings, mask=mask_m[:, None] & mask_n[None, :])
 
 
-@triton.jit
-def embedding_backward_kernel(
-    grad_output_ptr,
-    grad_weight_ptr,
-    indices_ptr,
-    n_elements,
-    embedding_dim: tl.constexpr,
-    BLOCK_SIZE_M: tl.constexpr,
-    BLOCK_SIZE_N: tl.constexpr,
-):
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
-
-    start_m = pid_m * BLOCK_SIZE_M
-    start_n = pid_n * BLOCK_SIZE_N
-    offsets_m = start_m + tl.arange(0, BLOCK_SIZE_M)
-    mask_m = offsets_m < n_elements
-    indices = tl.load(indices_ptr + offsets_m, mask=mask_m, other=0)
-    offsets_n = start_n + tl.arange(0, BLOCK_SIZE_N)
-    mask_n = offsets_n < embedding_dim
-
-    grad_output = tl.load(
-        grad_output_ptr + offsets_m[:, None] * embedding_dim + offsets_n[None, :],
-        mask=mask_m[:, None] & mask_n[None, :],
-        other=0.0,
-    )
-
-    grad_weight_offsets = indices[:, None] * embedding_dim + offsets_n[None, :]
-
-    tl.atomic_add(
-        grad_weight_ptr + grad_weight_offsets,
-        grad_output,
-        mask=mask_m[:, None] & mask_n[None, :],
-    )
+_embedding_vjp = vtc.autodiff(embedding_forward_kernel, fast_math=True, zeroed_grad_args=("embeddings_ptr",))
 
 
 class LigerEmbeddingFunction(torch.autograd.Function):
@@ -128,10 +96,12 @@ class LigerEmbeddingFunction(torch.autograd.Function):
             triton.cdiv(embedding_dim, BLOCK_SIZE_N),
         )
 
-        embedding_backward_kernel[grid](
-            grad_output,
-            grad_weight,
-            indices,
+        # Repeated indices share a gradient row. The gather's VJP must
+        # accumulate all occurrences, leaving unreferenced rows at zero.
+        _embedding_vjp[grid](
+            vtc.Duplicated(embedding_table, grad_weight),
+            vtc.Const(indices),
+            vtc.DuplicatedNoNeed.from_seed(grad_output),
             n_elements,
             embedding_dim=embedding_dim,
             BLOCK_SIZE_M=BLOCK_SIZE_M,
