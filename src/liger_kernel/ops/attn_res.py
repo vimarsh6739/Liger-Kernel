@@ -25,7 +25,6 @@ import triton.language as tl
 import vtc
 
 from liger_kernel.ops.utils import ensure_contiguous
-from liger_kernel.ops.utils import torch_to_triton_dtype
 
 # ============================================================================
 # Forward Kernel
@@ -46,7 +45,6 @@ def _attn_res_fwd_kernel(
     eps: tl.constexpr,
     BLOCK_D: tl.constexpr,
     MAX_BLOCKS: tl.constexpr,
-    NORM_DTYPE: tl.constexpr = None,
 ):
     """Forward: one program per token position."""
     tok = tl.program_id(0).to(tl.int64)
@@ -56,10 +54,6 @@ def _attn_res_fwd_kernel(
     # Load shared vectors
     w_query = tl.load(W_query_ptr + cols, mask=d_mask, other=0.0).to(tl.float32)
     w_norm = tl.load(W_norm_ptr + cols, mask=d_mask, other=0.0)
-    if NORM_DTYPE is not None:
-        # The shared FP32 gradient storage must not promote key formation.
-        w_norm = w_norm.to(NORM_DTYPE)
-
     # Pass 1: compute scores = dot(w_query, RMSNorm(v_i)) for each block
     # scores[i] is stored at register position i via tl.where (workaround for
     # Triton lacking true scalar indexing into a register-held vector; the
@@ -192,7 +186,6 @@ def attn_res_forward(blocks, w_query, w_norm, eps=1e-6):
         eps,
         BLOCK_D=BLOCK_D,
         MAX_BLOCKS=MAX_BLOCKS,
-        NORM_DTYPE=None,
         num_warps=nw,
     )
 
@@ -216,15 +209,16 @@ def attn_res_backward(dh, V_3d, w_query, w_norm, Alpha, RSTD, eps=1e-6):
     BLOCK_D = _next_pow2(D)
     MAX_BLOCKS = _get_max_blocks(N)
     nw = 4
-    if BLOCK_D >= 2048:
+    # Four warps avoid a larger cross-warp reduction for short stacks.
+    if BLOCK_D > 2048 or (BLOCK_D == 2048 and N > 4):
         nw = 8
     if BLOCK_D >= 8192:
         nw = 16
 
     _attn_res_vjp[(n_tokens,)](
         vtc.Duplicated(V_3d, dV),
-        vtc.Duplicated(w_query.float(), dW_query),
-        vtc.Duplicated(w_norm.float(), dW_norm),
+        vtc.Duplicated(w_query, dW_query),
+        vtc.Duplicated(w_norm, dW_norm),
         vtc.DuplicatedNoNeed.from_seed(dh_2d),
         vtc.Const(Alpha),
         vtc.Const(RSTD),
@@ -233,9 +227,9 @@ def attn_res_backward(dh, V_3d, w_query, w_norm, Alpha, RSTD, eps=1e-6):
         D,
         eps,
         BLOCK_D=BLOCK_D,
-        NORM_DTYPE=torch_to_triton_dtype[w_norm.dtype],
         MAX_BLOCKS=MAX_BLOCKS,
         num_warps=nw,
+        num_stages=1,
     )
 
     return dV, dW_query.to(w_query.dtype), dW_norm.to(w_norm.dtype)

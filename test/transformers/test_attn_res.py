@@ -226,6 +226,9 @@ def test_attn_res_int32_offset_overflow():
     out = LigerAttnResFunction.apply(V, wq, wn, 1e-6)
     exp = ref_chunked(V, wq, wn)
     assert_verbose_allclose(out, exp, atol=1e-1, rtol=1e-2)
+    del exp
     out.sum().backward()
     torch.cuda.synchronize()
-    assert torch.isfinite(V.grad).all()
+    # Check every gradient without materializing masks for all 2.29B
+    # elements simultaneously. Keep the original int64 indexing case.
+    assert torch.stack([torch.isfinite(chunk).all() for chunk in V.grad.split(2048, dim=2)]).all()
