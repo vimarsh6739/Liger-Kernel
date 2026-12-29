@@ -56,6 +56,7 @@ def _fused_ce_tvd_forward_kernel(
     n_cols: tl.constexpr,
     ignore_index: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    RECENTER: tl.constexpr = False,
 ):
     """One program per token row.
 
@@ -71,46 +72,57 @@ def _fused_ce_tvd_forward_kernel(
         tl.store(tvd_ptr + pid, 0.0)
         # Sentinel log-sum-exps are never consumed: backward returns early on
         # the same predicate.
-        tl.store(student_lse_ptr + pid, 0.0)
-        tl.store(teacher_lse_ptr + pid, 0.0)
+        if not RECENTER:
+            tl.store(student_lse_ptr + pid, 0.0)
+            tl.store(teacher_lse_ptr + pid, 0.0)
         return
 
     base_offsets = tl.arange(0, BLOCK_SIZE)
 
-    # Pass 1: online max / sum-exp for both rows at once.
-    student_max = -float("inf")
-    student_sumexp = 0.0
-    # Without the target term, so the CE survives once p_target rounds to 1.
+    # For reverse, use the existing LSEs as fixed shifts. The student
+    # still needs an active denominator, even though its mass is one
+    # in exact arithmetic. The teacher is constant.
+    student_shift = tl.load(student_lse_ptr + pid) if RECENTER else -float("inf")
+    teacher_shift = tl.load(teacher_lse_ptr + pid) if RECENTER else -float("inf")
     student_sumexp_others = 0.0
-    teacher_max = -float("inf")
+    student_sumexp = 0.0
     teacher_sumexp = 0.0
-
+    student_at_target = 0.0
     for i in range(0, n_cols, BLOCK_SIZE):
         offsets = i + base_offsets
         mask = offsets < n_cols
-
         student = tl.load(student_ptr + offsets, mask=mask, other=-float("inf")).to(tl.float32)
-        teacher = tl.load(teacher_ptr + offsets, mask=mask, other=-float("inf")).to(tl.float32)
+        if RECENTER:
+            # Extract the selected value out of this same load so AD
+            # can fold its contribution into a full-row gradient store.
+            student_at_target += tl.sum(tl.where(offsets == target, student, 0.0), axis=0)
+            new_shift = student_shift
+            scale = 1.0
+        else:
+            teacher = tl.load(teacher_ptr + offsets, mask=mask, other=-float("inf")).to(tl.float32)
+            new_teacher_shift = tl.maximum(teacher_shift, tl.max(teacher, axis=0))
+            teacher_sumexp = teacher_sumexp * tl.exp(teacher_shift - new_teacher_shift) + tl.sum(
+                tl.exp(teacher - new_teacher_shift), axis=0
+            )
+            teacher_shift = new_teacher_shift
+            new_shift = tl.maximum(student_shift, tl.max(student, axis=0))
+            scale = tl.exp(student_shift - new_shift)
+        mass = tl.exp(student - new_shift)
+        if not RECENTER:
+            student_sumexp = student_sumexp * scale + tl.sum(mass, axis=0)
+        # Keep the CE accurate when the target probability rounds to one.
+        student_sumexp_others = student_sumexp_others * scale + tl.sum(tl.where(offsets != target, mass, 0.0), axis=0)
+        student_shift = new_shift
 
-        student_block_max = tl.max(student, axis=0)
-        new_student_max = tl.maximum(student_max, student_block_max)
-        student_scale = tl.exp(student_max - new_student_max)
-        student_exp = tl.exp(student - new_student_max)
-        student_sumexp = student_sumexp * student_scale + tl.sum(student_exp, axis=0)
-        student_sumexp_others = student_sumexp_others * student_scale + tl.sum(
-            tl.where(offsets != target, student_exp, 0.0), axis=0
-        )
-        student_max = new_student_max
-
-        teacher_block_max = tl.max(teacher, axis=0)
-        new_teacher_max = tl.maximum(teacher_max, teacher_block_max)
-        teacher_sumexp = teacher_sumexp * tl.exp(teacher_max - new_teacher_max) + tl.sum(
-            tl.exp(teacher - new_teacher_max), axis=0
-        )
-        teacher_max = new_teacher_max
-
-    student_lse = student_max + tl.log(student_sumexp)
-    teacher_lse = teacher_max + tl.log(teacher_sumexp)
+    if RECENTER:
+        student_lse = student_shift
+        teacher_lse = teacher_shift
+        normalizer = student_sumexp_others + tl.exp(student_at_target - student_shift)
+    else:
+        student_at_target = tl.load(student_ptr + target).to(tl.float32)
+        student_lse = student_shift + tl.log(student_sumexp)
+        teacher_lse = teacher_shift + tl.log(teacher_sumexp)
+        normalizer = 1.0
 
     # Pass 2 computes total variation.
     abs_diff_sum = 0.0
@@ -123,26 +135,25 @@ def _fused_ce_tvd_forward_kernel(
 
         # Masked lanes carry -inf, so both probabilities vanish and contribute
         # nothing to either accumulator.
-        p = tl.exp(student - student_lse)
+        student_mass = tl.exp(student - student_lse)
         q = tl.exp(teacher - teacher_lse)
+        diff = student_mass / normalizer - q
+        # Compare the actual forward probabilities. Renormalizing may
+        # otherwise break exact ties, which use the zero subgradient.
+        distance = tl.where(student_mass > q, diff, tl.where(student_mass < q, -diff, 0.0))
+        abs_diff_sum += tl.sum(distance, axis=0)
 
-        diff = p - q
-        # Select the zero subgradient at ties, including padded lanes.
-        abs_diff_sum += tl.sum(tl.where(diff == 0.0, 0.0, tl.abs(diff)), axis=0)
-
-    student_at_target = tl.load(student_ptr + target).to(tl.float32)
-
-    tl.store(ce_ptr + pid, target_nll(student_at_target, student_max, student_sumexp_others))
+    tl.store(ce_ptr + pid, target_nll(student_at_target, student_shift, student_sumexp_others))
     tl.store(tvd_ptr + pid, 0.5 * abs_diff_sum)
-    tl.store(student_lse_ptr + pid, student_lse)
-    tl.store(teacher_lse_ptr + pid, teacher_lse)
+    if not RECENTER:
+        tl.store(student_lse_ptr + pid, student_lse)
+        tl.store(teacher_lse_ptr + pid, teacher_lse)
 
 
 _fused_ce_tvd_vjp = vtc.autodiff(
     _fused_ce_tvd_forward_kernel,
     fast_math=True,
     zeroed_grad_args=("student_ptr",),
-    saved_output_args=("student_lse_ptr", "teacher_lse_ptr"),
 )
 
 
@@ -213,6 +224,7 @@ def fused_ce_tvd_backward(
             ignore_index=ignore_index,
             BLOCK_SIZE=BLOCK_SIZE,
             num_warps=num_warps,
+            RECENTER=True,
         )
 
     return grad_student
