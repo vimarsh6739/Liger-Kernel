@@ -30,18 +30,6 @@ _ADDMM_SUPPORTS_OUT_DTYPE = _TORCH_VERSION >= Version("2.8.0")
 REDUCTION_LITERAL = Literal["batchmean", "mean", "sum"]
 
 
-def get_num_warps(BLOCK_SIZE):
-    num_warps = 4
-    if BLOCK_SIZE >= 32768:
-        num_warps = 32 if not is_hip() else 16
-    elif BLOCK_SIZE >= 8192:
-        num_warps = 16
-    elif BLOCK_SIZE >= 2048:
-        num_warps = 8
-
-    return num_warps
-
-
 @triton.jit
 def _exp_excess(d):
     # e^-d - 1 + d without cancellation, for |d| <= 0.5
@@ -79,73 +67,71 @@ def _kl_div_kernel(
     # Everything below runs on fp32 values upcast from X on load (registers),
     # so HBM only ever sees the native-precision logits buffer. Y, the student
     # log-probabilities, is never materialized: Y = x / T - logsumexp(x / T).
-    # Pass 1: row max of x / T (masked lanes forced to -inf, sign-of-T safe).
+
+    # Use one maximum as the origin. Its centered logit is identically
+    # zero. Other maxima still have a derivative, including at exact ties.
     m = float("-inf")
+    pivot = 0
     for i in range(0, n_cols, BLOCK_SIZE):
         offsets = i + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_cols
         x = tl.load(X_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
         x = tl.where(mask, x / temperature, float("-inf"))
-        m = tl.maximum(m, tl.max(x, axis=0))
+        block_max, idx = tl.max(x, axis=0, return_indices=True)
+        pivot = tl.where(block_max > m, i + idx, pivot)
+        m = tl.maximum(block_max, m)
+    origin = tl.load(X_ptr + pivot).to(tl.float32) / temperature
 
-    # Pass 2: softmax denominator and target mass. The max entries (x == m, exp(x - m) == 1) are summed apart, so
-    # log(s) keeps the others' mass when it is far below 1 (arXiv 2610.31642, Eq. 5).
+    # Compute the ordinary loss and the range of log Q - centered logits
+    # together. Leave the pivot's unit mass out of the denominator sum
+    # so log1p retains a small tail even when 1 + tail rounds to one.
     a2 = 0.0
-    a2_64 = tl.zeros((), dtype=tl.float64)
-    n_max = 0.0
     s_others = 0.0
     q_gap = 0.0
-    off_support = 0.0
+    min_gap = float("inf")
+    max_gap = float("-inf")
     clamped = 0.0
     for i in range(0, n_cols, BLOCK_SIZE):
         offsets = i + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_cols
         x = tl.load(X_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-        x = tl.where(mask, x / temperature, float("-inf"))
         q = tl.load(Q_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-        is_max = x == m
+        z = tl.where(mask & (offsets != pivot), x / temperature - origin, 0.0)
+        s_others += tl.sum(tl.where(mask & (offsets != pivot), tl.exp(z), 0.0), axis=0)
+        raw_gap = tl.log(q) - z
         a2 += tl.sum(q, axis=0)
-        # Preserve the derivative of each tied maximum. Counting with a
-        # boolean discards those contributions in the log(s) branch.
-        n_max += tl.sum(tl.where(is_max, tl.exp(x - m), 0.0), axis=0)
-        s_others += tl.sum(tl.where(is_max, 0.0, tl.exp(x - m)), axis=0)
-        a2_64 += tl.sum(q.to(tl.float64), axis=0)
-        q_gap += tl.sum(tl.where(q > 0.0, q * (tl.log(q) - (x - m)), 0.0), axis=0)
-        off_support += tl.sum(tl.where(mask & (q == 0.0), tl.exp(x - m), 0.0), axis=0)
+        q_gap += tl.sum(tl.where(q > 0.0, q * raw_gap, 0.0), axis=0)
+        min_gap = tl.minimum(min_gap, tl.min(tl.where(q > 0.0, raw_gap, float("inf")), axis=0))
+        max_gap = tl.maximum(max_gap, tl.max(tl.where(q > 0.0, raw_gap, float("-inf")), axis=0))
         clamped += tl.sum(tl.where((q > 0.0) & (q < eps), q * (tl.log(eps) - tl.log(q)), 0.0), axis=0)
 
-    s = s_others + n_max
-    log_s = tl.where(n_max == 1.0, log1p(s_others), tl.log(s))
-    mean_gap = q_gap / a2
+    mean_gap = q_gap / tl.where(a2 > 0.0, a2, 1.0)
+    near = (a2 > 0.0) & (tl.maximum(max_gap - mean_gap, mean_gap - min_gap) <= 0.5)
+    loss = q_gap + a2 * log1p(s_others) + clamped
 
-    loss = 0.0
+    # Only near the target do we need the compensated expression
+    # (arXiv 2610.31642, Eq. 9). The two extrema above bound every
+    # centered gap on the support of Q.
+    a2_64 = tl.zeros((), dtype=tl.float64)
+    off_support = 0.0
     gap_excess = 0.0
     centered = 0.0
-    max_gap = 0.0
-
-    # Pass 3: KL(Q || P) = sum(Q * (log(max(Q, eps)) - log P)) from the centered log P, so a common offset of the logits
-    # never enters as two large terms that cancel.
     for i in range(0, n_cols, BLOCK_SIZE):
         offsets = i + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_cols
-        x = tl.load(X_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-        x = tl.where(mask, x / temperature, float("-inf"))
-        q = tl.load(Q_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-        # At a unique maximum x - m is identically zero. Make this
-        # explicit so the adjoint never subtracts two rounded unit masses.
-        centered_x = tl.where((n_max == 1.0) & (x == m), 0.0, x - m)
-        loss += tl.sum(tl.where(mask, q * (tl.log(tl.maximum(q, eps)) - (centered_x - log_s)), 0.0), axis=0)
-        gap = tl.where(q > 0.0, (tl.log(q) - (x - m)) - mean_gap, 0.0)
-        max_gap = tl.maximum(max_gap, tl.max(tl.abs(gap), axis=0))
-        gap = tl.minimum(tl.maximum(gap, -0.5), 0.5)
-        gap_excess += tl.sum(tl.where(q > 0.0, q * _exp_excess(gap), 0.0), axis=0)
-        centered += tl.sum(tl.where(q > 0.0, q * expm1(-gap), 0.0), axis=0)
+        # Mask the reads as well as the compensation. Keeping the loads
+        # in the loop body lets reverse replay the immutable tiles.
+        x = tl.load(X_ptr + offsets, mask=mask & near, other=0.0).to(tl.float32)
+        q = tl.load(Q_ptr + offsets, mask=mask & near, other=0.0).to(tl.float32)
+        if near:
+            z = tl.where(mask & (offsets != pivot), x / temperature - origin, 0.0)
+            gap = tl.where(q > 0.0, (tl.log(q) - z) - mean_gap, 0.0)
+            a2_64 += tl.sum(q.to(tl.float64), axis=0)
+            off_support += tl.sum(tl.where(mask & (q == 0.0), tl.exp(z), 0.0), axis=0)
+            gap_excess += tl.sum(q * _exp_excess(gap), axis=0)
+            centered += tl.sum(q * expm1(-gap), axis=0)
 
-    # Near the target, the sum above is a small KL left over from O(1) terms. There, with gap = log Q - log P centered
-    # under Q, KL = a2 log a2 + sum Q (e^-gap - 1 + gap) + a2 (log1p(B) - B) + a2 log1p(R) for B = sum Q expm1(-gap) / a2
-    # and R the student mass off Q's support, all of which keep the small part (arXiv 2610.31642, Eq. 9). `clamped` adds
-    # back the eps clamp of log Q.
-    if max_gap <= 0.5:
+    if near:
         b = centered / a2
         log_a2 = log1p((a2_64 - 1.0).to(tl.float32))
         r = off_support * tl.exp(mean_gap) / (a2 * (1.0 + b))
@@ -171,8 +157,8 @@ def fused_linear_kl_div_forward(
     device = student_input.device
 
     # inputs have shape: BT x H
-    # the only chunk-sized transient is the native-precision logits/grad buffer of
-    # shape chunk_size x V (the FP32 math happens in-kernel on upcast values in
+    # the logits and their separate native-precision gradient each have shape
+    # chunk_size x V (the FP32 math happens in-kernel on upcast values in
     # registers); partitioning the number of tokens BT into chunks keeps it within
     # the transient budget of _CHUNK_MEM_CONST x BT x H (see fused_linear_cross_entropy.py):
     # inc_factor = (V + _CHUNK_MEM_CONST*H - 1) // (_CHUNK_MEM_CONST*H), chunk_size = (BT + inc_factor - 1) // inc_factor

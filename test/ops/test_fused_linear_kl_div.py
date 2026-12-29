@@ -176,3 +176,27 @@ def test_kl_loss_and_grad_tied_maxima():
     loss, dx = dispatch("kl_loss_and_grad", logits, q, None, -100, 1.0, 1e-10, 1.0, backend="nvidia-triton")
     torch.testing.assert_close(loss, kl.sum(-1).float())
     torch.testing.assert_close(dx, grad.float(), atol=1e-6, rtol=1e-5)
+
+
+def test_kl_loss_and_grad_centered_gaps():
+    # Mix both paths in a single grid. Include tails beyond the first tile,
+    # a maximum tied across tiles, and a target with incomplete support.
+    x = torch.full((5, 2051), -18.0, device="cuda")
+    x[0, -1] = 3.0
+    x[1, [1, -1]] = 3.0
+    x[2:, [0, -2]] = 0.0
+    q = x.double().softmax(-1).float()
+    q[0, 0] = 0.03
+    q[1, 0] = 0.05
+    q[2, 0] += 1e-3
+    q[2, -2] -= 1e-3
+    q[3, 1:-2] = 0.0
+    q[4] = 0.0
+    eps = 1e-10
+    ref = x.double().requires_grad_()
+    target = q.double()
+    terms = target * (target.clamp_min(eps).log() - ref.log_softmax(-1))
+    grad = torch.autograd.grad(terms.sum(), ref)[0]
+    loss, dx = dispatch("kl_loss_and_grad", x, q, None, -100, 1.0, eps, 1.0, backend="nvidia-triton")
+    torch.testing.assert_close(loss.double(), terms.sum(-1), atol=2e-9, rtol=1e-4)
+    torch.testing.assert_close(dx.double(), grad, atol=2e-8, rtol=1e-4)

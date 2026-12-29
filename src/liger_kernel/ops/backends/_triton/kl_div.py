@@ -29,9 +29,7 @@ import vtc
 
 from liger_kernel.backends import Capability
 from liger_kernel.backends import register_op
-from liger_kernel.ops.fused_linear_kl_div import MAX_FUSED_SIZE
 from liger_kernel.ops.fused_linear_kl_div import _kl_div_reverse
-from liger_kernel.ops.fused_linear_kl_div import get_num_warps
 from liger_kernel.ops.kl_div import LigerKLDivLossFunction
 
 _TRITON_KLDIV_TOLERANCES = {
@@ -120,7 +118,8 @@ def kl_loss_and_grad_triton(
         raise ValueError(f"kl_loss_and_grad_triton: only mode='default'; got {mode!r}")
 
     chunk_n_rows, V = logits_chunk.shape
-    BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
+    # Limit live values across the reductions in the differentiated kernel.
+    BLOCK_SIZE = min(2048, triton.next_power_of_2(V))
     has_label = shift_labels is not None
     # Pre-zeroed: rows ignored via ``ignore_index`` return early from the
     # kernel without writing the loss, and the caller sums every row.
@@ -143,6 +142,7 @@ def kl_loss_and_grad_triton(
         scale=scale,
         BLOCK_SIZE=BLOCK_SIZE,
         HAS_LABEL=has_label,
-        num_warps=get_num_warps(BLOCK_SIZE),
+        num_warps=4,
+        num_stages=2,
     )
     return loss_rows, dx
