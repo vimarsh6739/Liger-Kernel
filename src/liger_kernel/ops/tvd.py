@@ -8,7 +8,7 @@ import vtc
 
 from liger_kernel.ops.utils import ensure_contiguous
 
-MAX_FUSED_SIZE = 65536 // 4
+MAX_FUSED_SIZE = 1024
 
 REDUCTION_LITERAL = Literal["none", "sum", "mean", "batchmean"]
 
@@ -56,16 +56,13 @@ def _tv_distance_kernel(
     reduction: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1)
     p_ptr += pid * p_stride
     q_ptr += pid * q_stride
     loss_ptr += pid * loss_stride
 
-    base_offsets = tl.arange(0, BLOCK_SIZE)
-
-    # Pin the scalar to fp32. Eager Triton specializes a non-constexpr Python float to
-    # fp32, but Inductor specializes it to fp64; mixing an fp64 scalar into the loop body
-    # promotes the gradient expression to float64 on every iteration and makes the
-    # compiled path disagree with eager. This cast is a no-op on the eager path.
+    # Inductor can specialize the scale to FP64. Keep the gradient
+    # computation in FP32 in both eager and compiled calls.
     scale = tl.cast(scale, tl.float32)
 
     if HAS_LABEL:
@@ -73,27 +70,18 @@ def _tv_distance_kernel(
             # Both the loss and its input gradient start at zero.
             return
 
-    loss_sum = 0.0
-    for i in range(0, n_cols, BLOCK_SIZE):
-        offsets = i + base_offsets
-        mask = offsets < n_cols
-
-        p = tl.load(p_ptr + offsets, mask=mask, other=0.0)
-        q = tl.load(q_ptr + offsets, mask=mask, other=0.0)
-
-        # TVD(P || Q) = 0.5 * |P - Q|
-        # Stop at ties to select the zero subgradient of absolute value.
-        diff = p.to(tl.float32) - q.to(tl.float32)
-        tv_loss = tl.where(diff == 0, 0.0, 0.5 * tl.abs(diff))
-
-        if reduction == _REDUCTION_MODE_NONE:
-            tl.store(loss_ptr + offsets, tv_loss, mask=mask)
-        else:
-            loss_sum += tl.sum(tv_loss, axis=0)
-
-    if reduction != _REDUCTION_MODE_NONE:
-        # Fuse reduction scaling into loss (same scale as gradients; avoids Python division)
-        tl.store(loss_ptr, loss_sum * scale)
+    offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_cols
+    p = tl.load(p_ptr + offsets, mask=mask, other=0.0)
+    q = tl.load(q_ptr + offsets, mask=mask, other=0.0)
+    # Choose the zero subgradient at ties and keep the difference in
+    # FP32 even for narrow inputs.
+    diff = p.to(tl.float32) - q.to(tl.float32)
+    tv_loss = tl.where(diff == 0, 0.0, 0.5 * tl.abs(diff))
+    if reduction == _REDUCTION_MODE_NONE:
+        tl.store(loss_ptr + offsets, tv_loss, mask=mask)
+    else:
+        tl.store(loss_ptr + tile, tl.sum(tv_loss, axis=0) * scale)
 
 
 _tvd_reverse = vtc.autodiff(_tv_distance_kernel, fast_math=True, zeroed_grad_args=("p_ptr",))
@@ -105,11 +93,14 @@ def tv_distance_forward_triton(p, q, shift_labels, reduction, ignore_index, has_
     BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
     num_warps = get_num_warps(BLOCK_SIZE)
 
-    grid = (BT,)
+    # Each tile owns its gradient slice. The existing final reduction
+    # combines the partial losses without another kernel launch.
+    tiles = triton.cdiv(V, BLOCK_SIZE)
+    grid = (BT, tiles)
 
     reduction = _str_to_reduction_mode[reduction]
 
-    out_size = (BT, V) if reduction == _REDUCTION_MODE_NONE.value else (BT,)
+    out_size = (BT, V) if reduction == _REDUCTION_MODE_NONE.value else (BT, tiles)
     output_tensor = torch.zeros(out_size, device=p.device, dtype=torch.float32)
     grads = torch.zeros_like(p)
 
@@ -143,16 +134,14 @@ def tv_distance_forward_triton(p, q, shift_labels, reduction, ignore_index, has_
         BLOCK_SIZE=BLOCK_SIZE,
         HAS_LABEL=has_label,
         num_warps=num_warps,
+        num_stages=1,
         reduction=reduction,
     )
 
     # Loss and gradients are already scaled inside the kernel — no separate division needed
-    if reduction in (_REDUCTION_MODE_BATCHMEAN.value, _REDUCTION_MODE_MEAN.value):
-        return output_tensor.sum(), grads
-    elif reduction == _REDUCTION_MODE_SUM.value:
-        return output_tensor.sum(dim=0), grads
-    else:
+    if reduction == _REDUCTION_MODE_NONE.value:
         return output_tensor, grads
+    return output_tensor.sum(), grads
 
 
 def tvd_backward_triton(grad_output, grads):
