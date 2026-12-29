@@ -1,6 +1,7 @@
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 
 @triton.jit
@@ -25,7 +26,6 @@ def _triton_rope(
     pad_rd: tl.constexpr,
     rd: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-    BACKWARD_PASS: tl.constexpr = False,
 ):
     # q size: (bsz, seq_len, num_q_heads, head_dim)
     # q stride: (seq_len * num_q_heads * head_dim, num_q_heads * head_dim, head_dim, 1)
@@ -91,29 +91,19 @@ def _triton_rope(
     q_tile_2 = tl.load(q_ptr + second_half_q_offsets, mask=second_q_mask, other=0).to(sin_row.dtype)
     k_tile_2 = tl.load(k_ptr + second_half_k_offsets, mask=second_k_mask, other=0).to(sin_row.dtype)
 
-    if not BACKWARD_PASS:
-        # y = [x1, x2] * [cos, cos] + [-x2, x1] * [sin, sin]
-        new_q_tile_1 = q_tile_1 * cos_row - q_tile_2 * sin_row
-        tl.store(q_ptr + first_half_q_offsets, new_q_tile_1, mask=first_q_mask)
-        new_q_tile_2 = q_tile_2 * cos_row + q_tile_1 * sin_row
-        tl.store(q_ptr + second_half_q_offsets, new_q_tile_2, mask=second_q_mask)
+    # y = [x1, x2] * [cos, cos] + [-x2, x1] * [sin, sin]
+    new_q_tile_1 = q_tile_1 * cos_row - q_tile_2 * sin_row
+    tl.store(q_ptr + first_half_q_offsets, new_q_tile_1, mask=first_q_mask)
+    new_q_tile_2 = q_tile_2 * cos_row + q_tile_1 * sin_row
+    tl.store(q_ptr + second_half_q_offsets, new_q_tile_2, mask=second_q_mask)
 
-        new_k_tile_1 = k_tile_1 * cos_row - k_tile_2 * sin_row
-        tl.store(k_ptr + first_half_k_offsets, new_k_tile_1, mask=first_k_mask)
-        new_k_tile_2 = k_tile_2 * cos_row + k_tile_1 * sin_row
-        tl.store(k_ptr + second_half_k_offsets, new_k_tile_2, mask=second_k_mask)
-    else:
-        # with some math, we can get:
-        # dy = [dx1, dx2] * [cos, cos] + [-dx2, dx1] * [-sin, -sin]
-        new_q_tile_1 = q_tile_1 * cos_row + q_tile_2 * sin_row
-        tl.store(q_ptr + first_half_q_offsets, new_q_tile_1, mask=first_q_mask)
-        new_q_tile_2 = q_tile_2 * cos_row - q_tile_1 * sin_row
-        tl.store(q_ptr + second_half_q_offsets, new_q_tile_2, mask=second_q_mask)
+    new_k_tile_1 = k_tile_1 * cos_row - k_tile_2 * sin_row
+    tl.store(k_ptr + first_half_k_offsets, new_k_tile_1, mask=first_k_mask)
+    new_k_tile_2 = k_tile_2 * cos_row + k_tile_1 * sin_row
+    tl.store(k_ptr + second_half_k_offsets, new_k_tile_2, mask=second_k_mask)
 
-        new_k_tile_1 = k_tile_1 * cos_row + k_tile_2 * sin_row
-        tl.store(k_ptr + first_half_k_offsets, new_k_tile_1, mask=first_k_mask)
-        new_k_tile_2 = k_tile_2 * cos_row - k_tile_1 * sin_row
-        tl.store(k_ptr + second_half_k_offsets, new_k_tile_2, mask=second_k_mask)
+
+_rope_vjp = vtc.autodiff(_triton_rope, fast_math=True)
 
 
 def _resolve_rotary_dim(cos, head_dim, rotary_dim):
@@ -205,7 +195,6 @@ def rope_forward(q, k, cos, sin, position_ids=None, unsqueeze_dim=1, rotary_dim=
         pad_rd,
         rotary_dim,
         BLOCK_SIZE=BLOCK_SIZE,
-        BACKWARD_PASS=False,
     )
     return q.transpose(1, 2), k.transpose(1, 2), cos, sin
 
@@ -244,15 +233,17 @@ def rope_backward(dq, dk, cos, sin, position_ids=None, unsqueeze_dim=1, rotary_d
     cos = cos.contiguous()
     sin = sin.contiguous()
 
-    # backward is similar to forward except swapping few ops
-    _triton_rope[(n_row,)](
-        dq,
+    # With fixed frequencies this map is linear in Q and K. Evaluate
+    # its in-place VJP at zero, using private seeds as the input shadows.
+    dq, dk = dq.clone(), dk.clone()
+    _rope_vjp[(n_row,)](
+        vtc.Duplicated(torch.zeros_like(dq), dq),
         dq_row_stride,
-        dk,
+        vtc.Duplicated(torch.zeros_like(dk), dk),
         dk_row_stride,
-        cos,
+        vtc.Const(cos),
         cos.stride(-2),
-        sin,
+        vtc.Const(sin),
         sin.stride(-2),
         seq_len,
         batch_size,
@@ -266,7 +257,6 @@ def rope_backward(dq, dk, cos, sin, position_ids=None, unsqueeze_dim=1, rotary_d
         pad_rd,
         rotary_dim,
         BLOCK_SIZE=BLOCK_SIZE,
-        BACKWARD_PASS=True,
     )
     return dq.transpose(1, 2), dk.transpose(1, 2)
 
