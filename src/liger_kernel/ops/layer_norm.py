@@ -28,6 +28,7 @@ def _layer_norm_forward_kernel(
     eps,
     BLOCK_SIZE: tl.constexpr,
     BLOCK_ROW: tl.constexpr = 1,
+    ROWS_PER_PROGRAM: tl.constexpr = 1,
 ):
     """
     References:
@@ -43,6 +44,21 @@ def _layer_norm_forward_kernel(
     B_row = tl.load(B_ptr + col_offsets, mask=mask, other=0.0)
     W_f32 = W_row.to(tl.float32)
     B_f32 = B_row.to(tl.float32)
+
+    if ROWS_PER_PROGRAM > 1:
+        # Stream complete rows, keeping the affine parameters outside
+        # the loop. AD can then sum their contributions in registers.
+        first = tl.program_id(0).to(tl.int64) * ROWS_PER_PROGRAM
+        for i in range(ROWS_PER_PROGRAM):
+            row = first + i
+            x = tl.load(X_ptr + row * X_row_stride + col_offsets).to(tl.float32)
+            mean = vtc.saved_value(tl.sum(x, 0) / n_cols, tl.load(Mean_ptr + row * Mean_row_stride))
+            centered = x - mean
+            var = tl.sum(centered * centered, 0) / n_cols
+            rstd = vtc.saved_value(rsqrt(var + tl.cast(eps, tl.float32)), tl.load(RSTD_ptr + row * RSTD_row_stride))
+            y = centered * rstd * W_f32 + B_f32
+            tl.store(Y_ptr + row * Y_row_stride + col_offsets, y)
+        return
 
     # Calculate pointers for this row
     row_X_ptr = X_ptr + row_idx * X_row_stride
@@ -77,6 +93,7 @@ def _layer_norm_forward_kernel(
 _layer_norm_vjp = vtc.autodiff(
     _layer_norm_forward_kernel, fast_math=True, zeroed_grad_args=("X_ptr",), saved_output_args=("Mean_ptr", "RSTD_ptr")
 )
+_stream_layer_norm_vjp = vtc.autodiff(_layer_norm_forward_kernel, fast_math=True, zeroed_grad_args=("X_ptr",))
 
 
 def layer_norm_forward(X, W, B, eps):
@@ -150,20 +167,26 @@ def layer_norm_backward(dY, X, W, B, Mean, RSTD, eps, needs_dw=True, needs_db=Tr
     # parameters FP32 shadows so rows accumulate at the same precision.
     dw = torch.zeros_like(W, dtype=torch.float32) if needs_dw else None
     db = torch.zeros_like(B, dtype=torch.float32) if needs_db else None
-    # Reduce contributions locally before accumulating into shared affine
-    # gradients. Use whole rows so no padded lane can update a parameter.
-    elements = 16384 if n_rows >= 512 and 1024 < block <= 4096 else 8192
-    rows = min(32, max(1, elements // block))
-    while n_rows % rows:
-        rows //= 2
-    _layer_norm_vjp[(n_rows // rows,)](
+    # For wide, complete tiles accumulate across a loop of rows.
+    # Keep one stage so the compiler does not unroll the row reductions.
+    if (needs_dw or needs_db) and n_rows >= 1024 and n_rows % 8 == 0 and n_cols == block and 1024 < block <= 4096:
+        vjp, rows = _stream_layer_norm_vjp, 8
+        launch = {"ROWS_PER_PROGRAM": rows, "num_warps": 4, "num_stages": 1}
+    else:
+        elements = 16384 if n_rows >= 512 and 1024 < block <= 4096 else 8192
+        rows = min(32, max(1, elements // block))
+        while n_rows % rows:
+            rows //= 2
+        vjp = _layer_norm_vjp
+        launch = {"BLOCK_ROW": rows, "num_warps": warps}
+    vjp[(n_rows // rows,)](
         vtc.DuplicatedNoNeed.from_seed(dy),
         dy.stride(0),
         vtc.Duplicated(X, dx),
         X.stride(0),
-        vtc.Duplicated(W.float(), dw) if needs_dw else vtc.Const(W),
+        vtc.Duplicated(W, dw) if needs_dw else vtc.Const(W),
         W.stride(0),
-        vtc.Duplicated(B.float(), db) if needs_db else vtc.Const(B),
+        vtc.Duplicated(B, db) if needs_db else vtc.Const(B),
         B.stride(0),
         vtc.Const(Mean),
         Mean.stride(0),
@@ -172,8 +195,7 @@ def layer_norm_backward(dY, X, W, B, Mean, RSTD, eps, needs_dw=True, needs_db=Tr
         n_cols,
         eps,
         BLOCK_SIZE=block,
-        BLOCK_ROW=rows,
-        num_warps=warps,
+        **launch,
     )
     return dx.view_as(dY), dw.to(W.dtype) if needs_dw else None, db.to(B.dtype) if needs_db else None
 

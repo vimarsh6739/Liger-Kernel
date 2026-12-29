@@ -114,3 +114,21 @@ def test_liger_layer_norm_functional(
     assert torch.allclose(x1.grad, x2.grad, atol=atol, rtol=rtol)
     assert torch.allclose(w1.grad, w2.grad, atol=atol, rtol=rtol)
     assert torch.allclose(b1.grad, b2.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("needs_dw, needs_db", [(True, True), (True, False), (False, True)])
+def test_layer_norm_shared_parameters_across_rows(needs_dw, needs_db):
+    torch.manual_seed(42)
+    x = torch.randn((1024, 2048), device=device, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(2048, device=device, dtype=x.dtype, requires_grad=needs_dw)
+    b = torch.randn_like(w, requires_grad=needs_db)
+    seed = torch.randn_like(x)
+    y = LigerLayerNormFunction.apply(x, w, b, 1e-5)
+    active = [v for v in (x, w, b) if v.requires_grad]
+    actual = torch.autograd.grad(y, active, seed)
+
+    inputs = [v.detach().double().requires_grad_(v.requires_grad) for v in (x, w, b)]
+    ref = torch.nn.functional.layer_norm(inputs[0], (2048,), inputs[1], inputs[2], 1e-5)
+    expected = torch.autograd.grad(ref, [v for v in inputs if v.requires_grad], seed.double())
+    for got, want in zip(actual, expected):
+        assert (got.double() - want).norm() / want.norm() < 0.003
