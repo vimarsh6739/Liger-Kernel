@@ -3,6 +3,7 @@ from typing import Literal
 import torch
 import triton
 import triton.language as tl
+import vtc
 
 from liger_kernel.ops.utils import ensure_contiguous
 from liger_kernel.ops.utils import is_hip
@@ -51,7 +52,7 @@ def _kldiv_kernel_forward(
     gt_stride,  # int, ground truth stride
     loss_ptr,  # [B] or [B, S] if reduction == _REDUCTION_MODE_NONE, output ptr
     loss_stride,  # int, output stride
-    n_cols,  # int, number of columns in the input tensor
+    n_cols: tl.constexpr,  # int, number of columns in the input tensor
     eps,
     BLOCK_SIZE: tl.constexpr,
     # no default: torch.compile re-emits this kernel's source in a module without the
@@ -95,71 +96,7 @@ def _kldiv_kernel_forward(
         tl.store(loss_ptr, loss_sum)
 
 
-@triton.jit
-def _kldiv_kernel_backward(
-    target_ptr,
-    target_stride,
-    new_grads_ptr,
-    new_grads_stride,
-    n_cols,
-    BLOCK_SIZE: tl.constexpr,
-    log_target: tl.constexpr = False,
-):
-    pid = tl.program_id(0).to(tl.int64)
-
-    target_ptr += pid * target_stride
-    new_grads_ptr += pid * new_grads_stride
-
-    offsets = tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_cols
-
-    for i in range(0, n_cols, BLOCK_SIZE):
-        offsets = i + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < n_cols
-
-        target = tl.load(target_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-
-        if not log_target:
-            res = target * -1
-        else:
-            res = -tl.exp(target)
-
-        tl.store(new_grads_ptr + offsets, res, mask=mask)
-
-
-@triton.jit
-def _kldiv_kernel_backward_scaled(
-    target_ptr,
-    target_stride,
-    grad_output_ptr,
-    dx_ptr,
-    dx_stride,
-    n_cols,
-    scale,
-    BLOCK_SIZE: tl.constexpr,
-    log_target: tl.constexpr,
-    APPLY_SCALE: tl.constexpr,
-):
-    # One pass: dx = (-d/dy loss) * grad_output [* scale], stored in the input dtype.
-    # Same fp32 op order as the unfused path (negate, * grad_output, * scale, cast),
-    # so the result is bit-identical.
-    pid = tl.program_id(0).to(tl.int64)
-    target_ptr += pid * target_stride
-    dx_ptr += pid * dx_stride
-    g = tl.load(grad_output_ptr).to(tl.float32)
-
-    for i in range(0, n_cols, BLOCK_SIZE):
-        offsets = i + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < n_cols
-        target = tl.load(target_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-        if not log_target:
-            res = target * -1
-        else:
-            res = -tl.exp(target)
-        res = res * g
-        if APPLY_SCALE:
-            res = res * scale
-        tl.store(dx_ptr + offsets, res.to(dx_ptr.dtype.element_ty), mask=mask)
+_kldiv_vjp = vtc.autodiff(_kldiv_kernel_forward, fast_math=True, zeroed_grad_args=("y_ptr",))
 
 
 def kldiv_forward_triton(y_pred, y_true, log_target, reduction, eps):  # [BT, V]
@@ -201,30 +138,33 @@ def kldiv_forward_triton(y_pred, y_true, log_target, reduction, eps):  # [BT, V]
         return output_tensor
 
 
-def kldiv_backward_triton(target, grad_output, new_grads, log_target):
-    BT, V = target.shape
-    BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
-    num_warps = 32 if infer_device() == "xpu" else get_num_warps(BLOCK_SIZE)
-
-    grid = (BT,)
-
-    # We store the gradients in-place in the input tensor
-    _kldiv_kernel_backward[grid](
-        target,
-        target.stride(0),
-        new_grads,
-        new_grads.stride(0),
-        V,
-        BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=num_warps,
+def kldiv_backward_triton(y_pred, y_true, grad_output, log_target, reduction, eps):
+    rows, cols = y_pred.shape
+    block = min(MAX_FUSED_SIZE, triton.next_power_of_2(cols))
+    # Seed the per-row losses before the wrapper's final reduction.
+    seed = grad_output.float()
+    if reduction != "none":
+        if reduction == "mean":
+            seed = seed / (rows * cols)
+        elif reduction == "batchmean":
+            seed = seed / rows
+        seed = seed.expand(rows).contiguous()
+    dx = torch.zeros_like(y_pred)
+    _kldiv_vjp[(rows,)](
+        vtc.Duplicated(y_pred, dx),
+        y_pred.stride(0),
+        vtc.Const(y_true),
+        y_true.stride(0),
+        vtc.DuplicatedNoNeed.from_seed(seed),
+        seed.stride(0),
+        cols,
+        eps=eps,
+        BLOCK_SIZE=block,
+        num_warps=get_num_warps(block),
         log_target=log_target,
+        reduction=_str_to_reduction_mode[reduction],
     )
-
-    # If cross entropy is the last layer, grad_output is 1.0. Skip the mul then.
-    if torch.equal(grad_output, torch.tensor(1.0, device=grad_output.device)):
-        return new_grads
-
-    return new_grads * grad_output
+    return dx
 
 
 class LigerKLDivLossFunction(torch.autograd.Function):
@@ -263,8 +203,8 @@ class LigerKLDivLossFunction(torch.autograd.Function):
         Returns:
             torch.Tensor: The computed KL Divergence Loss, with shape (BT, V) if `reduction` is "none", else a scalar.
         """
-        ctx.save_for_backward(y_true)
-        ctx.input_dtype = y_pred.dtype
+        ctx.save_for_backward(y_pred, y_true)
+        ctx.eps = eps
         ctx.reduction = reduction
         ctx.log_target = log_target
         return kldiv_forward_triton(y_pred, y_true, log_target=log_target, reduction=reduction, eps=eps)
@@ -272,67 +212,6 @@ class LigerKLDivLossFunction(torch.autograd.Function):
     @staticmethod
     @ensure_contiguous
     def backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
-        """A backward pass for the KL Divergence Loss.
-
-        Args:
-            ctx: Torch autograd context
-            grad_output (torch.Tensor): The gradient of the loss with respect to the output.
-
-        Returns:
-            tuple[torch.Tensor, None, None, None, None]: The gradient of the loss with respect to the inputs and None for the other arguments of the forward method.
-        """
-        (y_true,) = ctx.saved_tensors
-
-        if grad_output.numel() == 1 and ctx.reduction != "none" and infer_device() == "cuda":
-            # Scalar upstream grad: fuse the grad_output multiply, the reduction scale and
-            # the cast to the input dtype into the kernel (one pass over BT x V instead of
-            # four, and no host sync from comparing grad_output to 1.0).
-            BT, V = y_true.shape
-            if ctx.reduction == "batchmean":
-                denom = BT
-            elif ctx.reduction == "mean":
-                denom = BT * V
-            else:
-                denom = None
-            # torch divides by a CPU scalar as a multiply by its fp32 reciprocal; match it.
-            scale = (
-                float(torch.tensor(1.0, dtype=torch.float32) / torch.tensor(float(denom), dtype=torch.float32))
-                if denom
-                else 1.0
-            )
-            dx = torch.empty_like(y_true, dtype=ctx.input_dtype)
-            BLOCK_SIZE = min(MAX_FUSED_SIZE, triton.next_power_of_2(V))
-            _kldiv_kernel_backward_scaled[(BT,)](
-                y_true,
-                y_true.stride(0),
-                grad_output.reshape(1).to(torch.float32),
-                dx,
-                dx.stride(0),
-                V,
-                scale,
-                BLOCK_SIZE=BLOCK_SIZE,
-                num_warps=get_num_warps(BLOCK_SIZE),
-                log_target=ctx.log_target,
-                APPLY_SCALE=denom is not None,
-            )
-            return dx, None, None, None, None
-
-        grad_dtype = torch.promote_types(torch.float32, torch.promote_types(ctx.input_dtype, y_true.dtype))
-        new_grads = torch.empty_like(y_true, dtype=grad_dtype)
-
-        derivative = kldiv_backward_triton(y_true, grad_output, new_grads, ctx.log_target)
-
-        if ctx.reduction == "batchmean":
-            derivative = derivative / y_true.shape[0]
-        elif ctx.reduction == "sum" or ctx.reduction == "none":
-            pass
-        elif ctx.reduction == "mean":
-            derivative = derivative / (y_true.shape[0] * y_true.shape[1])
-
-        return (
-            derivative.to(ctx.input_dtype),
-            None,
-            None,
-            None,
-            None,
-        )
+        y_pred, y_true = ctx.saved_tensors
+        dx = kldiv_backward_triton(y_pred, y_true, grad_output, ctx.log_target, ctx.reduction, ctx.eps)
+        return dx, None, None, None, None
