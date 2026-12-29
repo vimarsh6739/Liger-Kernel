@@ -2,9 +2,11 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+import vtc
 
 from torch.nn.modules.utils import _pair
 
+from liger_kernel.ops.softmax import _softmax_backward
 from liger_kernel.ops.softmax import _softmax_forward
 from liger_kernel.ops.sparsemax import _sparsemax_backward
 from liger_kernel.ops.sparsemax import _sparsemax_forward
@@ -41,27 +43,7 @@ def _mask_fwd_kernel(
     tl.store(out_ptr + batch_id * stride_b + offs, out, mask=in_bounds, cache_modifier=".cs")
 
 
-@triton.jit
-def _mask_bwd_kernel(
-    grad_in_ptr, out_ptr, stride_b, stride_m, stride_n, L, BLOCK: tl.constexpr, num_warps: tl.constexpr
-):
-    row_block = tl.program_id(0)
-    col_block = tl.program_id(1)
-    batch_id = tl.program_id(2)
-
-    row_idx = row_block * BLOCK + tl.arange(0, BLOCK)
-    col_idx = col_block * BLOCK + tl.arange(0, BLOCK)
-    in_bounds = (row_idx[:, None] < L) & (col_idx[None, :] < L)
-
-    base = grad_in_ptr + batch_id * stride_b
-    offs = row_idx[:, None] * stride_m + col_idx[None, :] * stride_n
-    grad_vals = tl.load(base + offs, mask=in_bounds, other=0.0, cache_modifier=".ca")
-
-    future = col_idx[None, :] > row_idx[:, None]
-    zero = tl.zeros(grad_vals.shape, dtype=grad_vals.dtype)
-    out = tl.where(future, zero, grad_vals)
-
-    tl.store(out_ptr + batch_id * stride_b + offs, out, mask=in_bounds, cache_modifier=".wb")
+_mask_vjp = vtc.autodiff(_mask_fwd_kernel, fast_math=True, zeroed_grad_args=("scores_ptr",))
 
 
 def _mask_tile_settings(L: int):
@@ -88,17 +70,23 @@ def _mask_inf_forward(scores: torch.Tensor) -> torch.Tensor:
     return out.view(*batch, L, L)
 
 
-def _mask_inf_backward(grad: torch.Tensor) -> torch.Tensor:
-    *batch, L, _ = grad.shape
-    N = int(torch.prod(torch.tensor(batch))) if batch else 1
-    grad_f = grad.view(N, L, L)
-    out = torch.empty_like(grad_f)
-
-    sb, sm, sn = grad_f.stride(0), grad_f.stride(1), grad_f.stride(2)
-    BLOCK_SIZE, num_warps = _mask_tile_settings(L)
-    grid = (triton.cdiv(L, BLOCK_SIZE), triton.cdiv(L, BLOCK_SIZE), N)
-    _mask_bwd_kernel[grid](grad_f, out, sb, sm, sn, L, BLOCK=BLOCK_SIZE, num_warps=num_warps)
-    return out.view(*batch, L, L)
+def _mask_backward(grad: torch.Tensor, mask_val: float) -> torch.Tensor:
+    length = grad.shape[-1]
+    seed = grad.contiguous().view(-1, length, length)
+    dx = torch.zeros_like(seed)
+    block, num_warps = _mask_tile_settings(length)
+    grid = (triton.cdiv(length, block), triton.cdiv(length, block), seed.shape[0])
+    # Masking is affine. Its VJP does not depend on the unmasked values.
+    _mask_vjp[grid](
+        vtc.Duplicated(seed, dx),
+        vtc.DuplicatedNoNeed.from_seed(seed),
+        *seed.stride(),
+        length,
+        mask_val=mask_val,
+        BLOCK=block,
+        num_warps=num_warps,
+    )
+    return dx.view_as(grad)
 
 
 def _mask_zero_forward(scores: torch.Tensor) -> torch.Tensor:
@@ -111,19 +99,6 @@ def _mask_zero_forward(scores: torch.Tensor) -> torch.Tensor:
     BLOCK_SIZE, num_warps = _mask_tile_settings(L)
     grid = (triton.cdiv(L, BLOCK_SIZE), triton.cdiv(L, BLOCK_SIZE), N)
     _mask_fwd_kernel[grid](scores_f, out, sb, sm, sn, L, mask_val=0.0, BLOCK=BLOCK_SIZE, num_warps=num_warps)
-    return out.view(*batch, L, L)
-
-
-def _mask_zero_backward(grad: torch.Tensor) -> torch.Tensor:
-    *batch, L, _ = grad.shape
-    N = int(torch.prod(torch.tensor(batch))) if batch else 1
-    grad_f = grad.view(N, L, L)
-    out = torch.empty_like(grad_f)
-
-    sb, sm, sn = grad_f.stride(0), grad_f.stride(1), grad_f.stride(2)
-    BLOCK_SIZE, num_warps = _mask_tile_settings(L)
-    grid = (triton.cdiv(L, BLOCK_SIZE), triton.cdiv(L, BLOCK_SIZE), N)
-    _mask_bwd_kernel[grid](grad_f, out, sb, sm, sn, L, BLOCK=BLOCK_SIZE, num_warps=num_warps)
     return out.view(*batch, L, L)
 
 
@@ -146,7 +121,8 @@ class LigerMultiTokenAttentionFunction(torch.autograd.Function):
             ctx.save_for_backward(scores_inf, activation_output, out_flat_sparse, weight, bias)
             ctx.out_flat_sparse_saved = True
         else:
-            probs_softmax, _, _, _ = _softmax_forward(scores_inf)
+            probs_softmax, block, warps, multi = _softmax_forward(scores_inf)
+            ctx.softmax_settings = (block, warps, multi)
             activation_output = probs_softmax
             ctx.save_for_backward(scores_inf, activation_output, weight, bias)
             ctx.out_flat_sparse_saved = False
@@ -192,7 +168,7 @@ class LigerMultiTokenAttentionFunction(torch.autograd.Function):
         dim = ctx.dim
         stride, padding, dilation, groups = (ctx.stride, ctx.padding, ctx.dilation, ctx.groups)
 
-        grad_conv = _mask_zero_backward(grad_out)
+        grad_conv = _mask_backward(grad_out, 0.0)
 
         conv_input = (
             F.pad(activation_output, (0, 0, *ctx.query_padding)) if any(ctx.query_padding) else activation_output
@@ -222,11 +198,9 @@ class LigerMultiTokenAttentionFunction(torch.autograd.Function):
                 raise RuntimeError("Internal error: Sparse flag is set but sparse tensor was not saved.")
             grad_scores_inf = _sparsemax_backward(grad_probs, out_flat_sparse, dim=dim)
         else:
-            grad_probs_cont = grad_probs
-            probs_cont = activation_output
-            dot = (grad_probs_cont * probs_cont).sum(dim=-1, keepdim=True)
-            grad_scores_inf = probs_cont * (grad_probs_cont - dot)
+            block, warps, multi = ctx.softmax_settings
+            grad_scores_inf = _softmax_backward(grad_probs, scores_inf, block, warps, multi)
 
-        grad_scores = _mask_inf_backward(grad_scores_inf)
+        grad_scores = _mask_backward(grad_scores_inf, -1e9)
 
         return (grad_scores, grad_weight, grad_bias, None, None, None, None, None)
