@@ -119,11 +119,9 @@ def _kl_div_kernel(
     for i in range(0, n_cols, BLOCK_SIZE):
         offsets = i + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_cols
-        # Mask the reads as well as the compensation. Keeping the loads
-        # in the loop body lets reverse replay the immutable tiles.
-        x = tl.load(X_ptr + offsets, mask=mask & near, other=0.0).to(tl.float32)
-        q = tl.load(Q_ptr + offsets, mask=mask & near, other=0.0).to(tl.float32)
         if near:
+            x = tl.load(X_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+            q = tl.load(Q_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
             z = tl.where(mask & (offsets != pivot), x / temperature - origin, 0.0)
             gap = tl.where(q > 0.0, (tl.log(q) - z) - mean_gap, 0.0)
             a2_64 += tl.sum(q.to(tl.float64), axis=0)
