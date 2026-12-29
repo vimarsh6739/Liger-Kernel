@@ -143,15 +143,16 @@ _project_vjp = vtc.autodiff(_descriptor_projection, fast_math=True)
 def _project_backward(x, gate, up, da, scale):
     b, s, dim = x.shape
     hidden = gate.shape[0]
-    # Different output tiles contribute to each projection gradient.
-    # VTC lowers descriptor load adjoints to additive TMA reductions.
-    # Each TMA reduction rounds to its destination type. Use FP32 input
-    # descriptors in the pullback so contributions from many tiles
-    # accumulate in FP32. Round once on return to the caller.
+    # TMA adds contributions from many programs to each gradient.
+    # Keep input tiles in their original precision and accumulate in
+    # FP32. Round once when returning the completed gradients.
     dtype = x.dtype
-    x, gate, up = (t.to(torch.float32, memory_format=torch.contiguous_format) for t in (x, gate, up))
-    dx, dg, du = (torch.zeros_like(t) for t in (x, gate, up))
-    bm, bn, bk = 32, 32, 32
+    x, gate, up = (t.contiguous() for t in (x, gate, up))
+    dx, dg, du = (torch.zeros_like(t, dtype=torch.float32) for t in (x, gate, up))
+    # Larger tiles reduce the number of TMA updates. Keep a smaller
+    # working set for FP32 input tiles and short or narrow matrices.
+    large = dtype in (torch.float16, torch.bfloat16) and s >= 64 and dim >= 64
+    bm, bn, bk = (64, 32, 64) if large else (32, 32, 32)
     grid = (triton.cdiv(s, bm) * triton.cdiv(hidden, bn), b)
     _project_vjp[grid](
         vtc.Duplicated(x, dx),
@@ -167,7 +168,7 @@ def _project_backward(x, gate, up, da, scale):
         bn,
         bk,
         num_warps=4,
-        num_stages=1,
+        num_stages=2 if large else 1,
     )
     return dx.to(dtype), dg.to(dtype), du.to(dtype)
 
