@@ -7,6 +7,7 @@ from test.utils import set_seed
 from test.utils import supports_bfloat16
 
 from liger_kernel.ops import LigerDyTFunction
+from liger_kernel.ops.dyt import _dyt_vjp
 from liger_kernel.transformers.dyt import LigerDyT
 from liger_kernel.transformers.functional import liger_dyt
 
@@ -38,6 +39,21 @@ class TorchDyT(torch.nn.Module):
 
 set_seed(42)
 device = infer_device()
+
+
+@pytest.mark.skipif(torch.version.cuda is None or not torch.cuda.is_available(), reason="CUDA graph tuner")
+def test_dyt_tuner_waits_for_previous_use_of_gradient_storage():
+    # Model a saved tanh tile becoming available to the gradient allocator.
+    # The final read must finish before the first tuning reset on another stream.
+    with torch.cuda.stream(torch.cuda.Stream()):
+        buffer = torch.ones(1023, device="cuda")
+        saved = torch.empty_like(buffer)
+        torch.cuda.current_stream().synchronize()
+        torch.cuda._sleep(80_000_000)
+        saved.copy_(buffer)
+        buffer.zero_()
+        _dyt_vjp.do_bench(buffer.zero_, quantiles=(0.5, 0.2, 0.8))
+        torch.testing.assert_close(saved, torch.ones_like(saved))
 
 
 @pytest.mark.parametrize("beta", [False, True])

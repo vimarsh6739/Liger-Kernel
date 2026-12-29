@@ -30,37 +30,52 @@ else:
     key=["N"],
 )
 @triton.jit
-def _dyt_fwd_kernel(X, Y, Alpha, Gamma, Beta, HAVE_BETA: tl.constexpr, N: tl.constexpr, BLOCK_N: tl.constexpr):
-    col = tl.cast(tl.program_id(1), tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
-    mask = col < N
-    row_id = tl.cast(tl.program_id(0), tl.int64)
+def _dyt_fwd_kernel(
+    X,
+    Y,
+    Alpha,
+    Gamma,
+    Beta,
+    HAVE_BETA: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    M=None,
+    BLOCK_M: tl.constexpr = 1,
+):
+    col = tl.program_id(1).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
+    row = tl.program_id(0).to(tl.int64)
+    if BLOCK_M == 1:
+        offsets = row * N + col
+        mask = col < N
+    else:
+        # Keep the parameter loads shared across a tile of rows.
+        # Reverse mode can reduce the broadcast adjoints locally.
+        rows = row * BLOCK_M + tl.arange(0, BLOCK_M)
+        offsets = rows[:, None] * N + col[None, :]
+        mask = (rows[:, None] < M) & (col[None, :] < N)
 
-    X += row_id * N
-    Y += row_id * N
     alpha = tl.load(Alpha).to(tl.float32)
-
-    gamma = tl.load(Gamma + col, mask=mask, other=0.0).to(tl.float32)
-
-    x = tl.load(X + col, mask=mask, other=0.0).to(tl.float32)
+    gamma = tl.load(Gamma + col, mask=col < N, other=0.0).to(tl.float32)
+    x = tl.load(X + offsets, mask=mask, other=0.0).to(tl.float32)
 
     tanh_x = tanh(alpha * x)
     y = tanh_x * gamma
     if HAVE_BETA:
-        beta = tl.load(Beta + col, mask=mask, other=0.0).to(tl.float32)
+        beta = tl.load(Beta + col, mask=col < N, other=0.0).to(tl.float32)
         y += beta
-    tl.store(Y + col, y, mask=mask)
+    tl.store(Y + offsets, y, mask=mask)
 
 
 class _DyTReverse:
     """Expose tensor arguments to Triton's tuner and reset hooks before binding activities."""
 
     fn = triton.jit(_dyt_fwd_kernel.fn.fn)
-    arg_names = ["X", "DY", "Alpha", "Gamma", "Beta", "DX", "DA", "DG", "DB", "N", "BLOCK_N"]
+    arg_names = ["X", "DY", "Alpha", "Gamma", "Beta", "DX", "DA", "DG", "DB", "N", "M", "BLOCK_N", "BLOCK_M"]
 
     def __init__(self):
         self.vjp = vtc.autodiff(self.fn, fast_math=True, zeroed_grad_args=("X",))
 
-    def run(self, X, DY, Alpha, Gamma, Beta, DX, DA, DG, DB, N, *, grid, **options):
+    def run(self, X, DY, Alpha, Gamma, Beta, DX, DA, DG, DB, N, M, *, grid, **options):
         if callable(grid):
             grid = grid(options)
         return self.vjp.run(
@@ -71,6 +86,7 @@ class _DyTReverse:
             vtc.Duplicated(Beta, DB) if Beta is not None else None,
             Beta is not None,
             N,
+            M=M,
             grid=grid,
             **options,
         )
@@ -79,9 +95,30 @@ class _DyTReverse:
         return self.run(*args, warmup=True, **kwargs)
 
 
+def _bench_dyt_vjp(kernel_call, quantiles):
+    # The graph timer starts its warmup on a new stream. A reset hook
+    # can overwrite storage still in use by earlier work on the caller's
+    # stream. Wait only on a tuning miss, before entering the timer.
+    torch.cuda.current_stream().synchronize()
+    return triton.testing.do_bench_cudagraph(kernel_call, quantiles=quantiles)
+
+
 _dyt_vjp = triton.autotune(
-    configs=_dyt_fwd_kernel.configs,
-    key=["N"],
+    configs=[
+        triton.Config({"BLOCK_M": bm, "BLOCK_N": bn}, num_stages=1, num_warps=4)
+        for bm, bn in [
+            (1, 1024),
+            (8, 256),
+            (16, 128),
+            (32, 64),
+            (32, 128),
+            (64, 32),
+        ]
+    ],
+    # Compare generated kernels on device. Timing the Python launch
+    # overhead can select contended single-row reductions on large inputs.
+    do_bench=_bench_dyt_vjp if torch.version.cuda is not None else None,
+    key=["M", "N"],
     reset_to_zero=["DX", "DA", "DG", "DB"],
 )(_DyTReverse())
 
@@ -118,7 +155,7 @@ def liger_dyt_bwd(dy, x, alpha, gamma, beta):
     db = torch.zeros_like(beta, dtype=torch.float32) if beta is not None else None
 
     def grid(meta):
-        return m, triton.cdiv(n, meta["BLOCK_N"])
+        return triton.cdiv(m, meta["BLOCK_M"]), triton.cdiv(n, meta["BLOCK_N"])
 
     _dyt_vjp[grid](
         rows,
@@ -131,6 +168,7 @@ def liger_dyt_bwd(dy, x, alpha, gamma, beta):
         dg,
         db,
         n,
+        m,
     )
     return dx.view_as(x), da.to(alpha.dtype), dg.to(gamma.dtype), db.to(beta.dtype) if beta is not None else None
 
